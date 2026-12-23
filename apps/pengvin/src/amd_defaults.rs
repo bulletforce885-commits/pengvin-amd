@@ -43,15 +43,28 @@ const ENOUGH_RAM_KIB: u64 = 12 << 20;
 
 /// The computer's RAM; 0 when it cannot be read, which leaves [`HOLDS_RAM`] off.
 fn ram_kib() -> u64 {
-    std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| mem_total(&text)).unwrap_or(0)
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| mem_total(&text))
+        .unwrap_or(0)
 }
 
 fn mem_total(meminfo: &str) -> Option<u64> {
-    meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse().ok()
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// What to set on this computer, given what the environment holds already.
-fn missing(threads: usize, ram_kib: u64, is_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+fn missing(
+    threads: usize,
+    ram_kib: u64,
+    is_set: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, &'static str)> {
     let wake = (threads < CONSOLE_THREADS).then_some(JOB_WAKE_MAX);
     SWITCHES
         .into_iter()

@@ -8,7 +8,7 @@ perf_hud = "fps"
 fullscreen = true
 window_system = "auto"
 vsync = false
-# 16.667 ms is a 60 Hz pace; leave it out to follow your monitor.
+# 16.667 ms is a 60 Hz pace, for this computer; the default is 10 ms.
 frame_interval = 16.667
 frame_start = "present_timed"
 frame_latency = 2
