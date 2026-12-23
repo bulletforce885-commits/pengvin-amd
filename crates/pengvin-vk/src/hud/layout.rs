@@ -225,6 +225,35 @@ fn outline(ink: &Canvas, radius: i32) -> Vec<u8> {
     alpha
 }
 
+/// `PENGVIN_BIG_FPS=1`: the `Mini` level as the frame rate alone, large enough to read across a room.
+/// Drawn with the largest type and doubled in the canvas, so both the copied and the blended panel show it.
+fn big_fps(corner: &Atlas, times: &Times) -> Layout {
+    const TIMES: usize = 2;
+    let atlas = pengvin_canvas::font::atlas_for_rows(2160);
+    let (font, edge) = (Font::Display, 5);
+    let text = format!("{:.0}", times.fps);
+    let probe = Canvas::new(1, 1, EDGE, atlas);
+    let widest = ('0'..='9').map(|d| probe.text_width(font, &format!("{d}{d}{d}"), 0)).max().unwrap_or(0);
+    let glyphs = || ('0'..='9').map(|d| atlas.glyph(font, d));
+    let ascent = glyphs().map(|g| -i32::from(g.top)).max().unwrap_or(0);
+    let descent = glyphs().map(|g| i32::from(g.top) + i32::from(g.h)).max().unwrap_or(0);
+    let width = (widest.max(probe.text_width(font, &text, 0)) + 2 * edge) as usize;
+    let height = (ascent + descent + 2 * edge) as usize;
+    let mut small = Canvas::new(width, height, EDGE, atlas);
+    let mut ink = Canvas::new(width, height, EDGE, atlas);
+    small.text(edge, edge + ascent, font, &text, TEXT, Align::Left, 0);
+    ink.text(edge, edge + ascent, font, &text, Colour(255, 255, 255, 255), Align::Left, 0);
+    let small_alpha = outline(&ink, edge);
+    let mut canvas = Canvas::new(width * TIMES, height * TIMES, EDGE, atlas);
+    let mut alpha = vec![0; width * height * TIMES * TIMES];
+    for (at, covered) in alpha.iter_mut().enumerate() {
+        let from = at / (width * TIMES) / TIMES * width + at % (width * TIMES) / TIMES;
+        *covered = small_alpha[from];
+        canvas.pixels[at] = small.pixels[from];
+    }
+    Layout { canvas, graph: None, frame_at: None, scale: corner.scale_milli as f32 / 1000.0, tracking_64: 0, alpha: Some(alpha) }
+}
+
 /// 9.7, 25.5, 174.
 fn short(v: f32) -> String {
     if v >= 99.95 { format!("{v:.0}") } else { format!("{v:.1}") }
@@ -248,10 +277,20 @@ fn bar_start(c: &Canvas, ix: i32, label_w: i32, gap: i32, name: &str) -> i32 {
     (ix + label_w).max(ix + c.text_width(Font::Label, name, 0) + gap)
 }
 
+fn initial_panel_height_units(level: Level) -> f32 {
+    match level {
+        Level::Fps => 128.0,
+        Level::Frame => 400.0,
+        Level::Full => 760.0,
+        _ => 1000.0,
+    }
+}
+
 /// The panel for `level` (never `Off`), its static part drawn.
 pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats: &Stats) -> Layout {
     if level == Level::Mini {
-        return mini(atlas, times);
+        static BIG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("PENGVIN_BIG_FPS").is_some_and(|v| v == "1"));
+        return if *BIG { big_fps(atlas, times) } else { mini(atlas, times) };
     }
     let scale = atlas.scale_milli as f32 / 1000.0;
     let px = |units: f32| (units * scale).round() as i32;
@@ -261,8 +300,8 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
         Level::Ultra => 430.0,
         _ => 372.0,
     });
-    // Drawn into a tall canvas, cut to the height the sections took.
-    let mut c = Canvas::panel(panel_w as usize, px(1000.0) as usize, PAGE, atlas);
+    // Drawn into a tall canvas sized for the level, cut to the height the sections took.
+    let mut c = Canvas::panel(panel_w as usize, px(initial_panel_height_units(level)) as usize, PAGE, atlas);
     let (ix, iw) = (pad, panel_w - 2 * pad);
     let right = ix + iw;
     let tracking = (11.0 * 0.09 * 64.0 * scale).round() as i32;
@@ -290,9 +329,14 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
     c.text(right - ms_w, head - px(18.0), Font::Figure, &short(times.frame_ms), TEXT, Align::Right, 0);
     // Each low gets the room of the widest figure `short` gives below 1000, so the names and the
     // divider stay put as the figures change.
-    let slot = (0..10)
-        .flat_map(|d| [format!("{d}{d}.{d}"), format!("{d}{d}{d}")])
-        .map(|s| c.text_width(Font::Value, &s, 0))
+    let slot = (b'0'..=b'9')
+        .flat_map(|d| {
+            let dec = [d, d, b'.', d];
+            let int = [d, d, d];
+            let dec_s = std::str::from_utf8(&dec).unwrap_or("");
+            let int_s = std::str::from_utf8(&int).unwrap_or("");
+            [c.text_width(Font::Value, dec_s, 0), c.text_width(Font::Value, int_s, 0)]
+        })
         .max()
         .unwrap_or(0);
     let mut x = right - c.text(right, head, Font::Label, " FPS", DISABLED, Align::Right, 0);
@@ -823,6 +867,24 @@ mod tests {
     }
 
     #[test]
+    fn the_big_frame_rate_is_large_keeps_its_size_and_shows_the_picture_around_it() {
+        let shown = |fps: f32| big_fps(atlas_for_rows(1080), &Times { fps, ..Times::default() });
+        let (slow, fast) = (shown(9.0), shown(144.0));
+        assert_eq!((slow.canvas.width, slow.canvas.height), (fast.canvas.width, fast.canvas.height));
+        println!("big fps: {} x {}", slow.canvas.width, slow.canvas.height);
+        assert!((90..300).contains(&slow.canvas.height) && slow.canvas.width < 640, "{} x {}", slow.canvas.width, slow.canvas.height);
+        let alpha = fast.alpha.as_deref().unwrap();
+        assert_eq!(alpha.len(), fast.canvas.pixels.len());
+        assert!(alpha[0] == 0 && alpha.contains(&255));
+        if let Some(out) = std::env::var_os("BIG_FPS_PPM") {
+            let c = &shown(42.0).canvas;
+            let mut ppm = format!("P6 {} {} 255\n", c.width, c.height).into_bytes();
+            c.pixels.iter().for_each(|p| ppm.extend([p[2], p[1], p[0]]));
+            std::fs::write(out, ppm).unwrap();
+        }
+    }
+
+    #[test]
     fn mini_keeps_its_size_as_the_figures_change_and_makes_room_for_the_shown_rate() {
         let atlas = atlas_for_rows(1080);
         let size = |times: Times| {
@@ -908,6 +970,37 @@ mod tests {
         assert!(narrow.width <= 640 && narrow.height < start.height);
         if let Some(file) = std::env::var_os("TYPING_PANEL_PICTURE") {
             std::fs::write(file, crate::hud::paint::png_with_alpha(&two, Some(&two_alpha))).unwrap();
+        }
+    }
+
+    #[test]
+    fn fps_level_ignores_system_stats_and_fits_tight_canvas() {
+        let mut frames = crate::hud::model::Frames::default();
+        let mut now = 1u64;
+        for i in 0..60u64 {
+            frames.frame(now, None, None);
+            now += 16_000_000 + i * 1000;
+        }
+        let times = frames.times();
+        let atlas = atlas_for_rows(1080);
+        let scale = atlas.scale_milli as f32 / 1000.0;
+        let full = full_stats();
+
+        let empty_fps = lay_out(Level::Fps, atlas, &times, &Stats::default());
+        let full_fps = lay_out(Level::Fps, atlas, &times, &full);
+        assert_eq!(empty_fps.canvas.width, full_fps.canvas.width);
+        assert_eq!(empty_fps.canvas.height, full_fps.canvas.height);
+        assert_eq!(empty_fps.canvas.surface, full_fps.canvas.surface);
+        assert_eq!(empty_fps.canvas.pixels, full_fps.canvas.pixels);
+
+        for level in [Level::Fps, Level::Frame, Level::Full, Level::Ultra] {
+            let layout = lay_out(level, atlas, &times, &full);
+            let initial = (initial_panel_height_units(level) * scale).round() as usize;
+            assert!(
+                layout.canvas.height < initial,
+                "{level:?} panel height {} must stay below initial height {initial}",
+                layout.canvas.height
+            );
         }
     }
 

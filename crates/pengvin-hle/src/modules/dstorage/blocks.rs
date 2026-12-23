@@ -316,6 +316,14 @@ fn current_decoded_limit() -> usize {
     if cached == usize::MAX { 0 } else { cached }
 }
 
+/// `PENGVIN_ONE_KEEP=1` (off by default): decoded bytes the keep of whole requests takes are not
+/// copied into the keep by packed bytes too.
+pub(super) fn one_keep() -> bool {
+    static ONE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("PENGVIN_ONE_KEEP").is_ok_and(|v| v == "1"));
+    *ONE
+}
+
 pub(super) fn decoded_eligible(len: usize) -> bool {
     (DECODED_MIN..=DECODED_MAX).contains(&len)
 }

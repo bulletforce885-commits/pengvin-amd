@@ -33,7 +33,9 @@ struct Stored {
     christmas_splash: bool,
     /// The last year the Christmas theme turned itself on, on December 25.
     christmas_year: i32,
-    /// Where updates come from.
+    /// Where updates come from. Its own key: the original PengVIn stores `update_source` as Radicle in the same file,
+    /// and an update from there would replace this build.
+    #[serde(rename = "amd_update_source")]
     update_source: UpdateSource,
 }
 

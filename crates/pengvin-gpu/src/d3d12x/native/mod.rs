@@ -259,6 +259,14 @@ static PAIRS: &[Pair] = &[
         pixel: "deferred_textured_alpha_clip_pixel",
     },
     Pair {
+        architectures: &[Architecture::Rdna3],
+        producer_stage: ShaderStage::Mesh,
+        producer_len: 4376,
+        producer: "deferred_textured_alpha_clip_mesh_gfx11",
+        pixel_len: 4760,
+        pixel: "deferred_textured_alpha_clip_pixel_gfx11",
+    },
+    Pair {
         architectures: &[Architecture::Rdna4],
         producer_stage: ShaderStage::Mesh,
         producer_len: 4376,
@@ -688,7 +696,7 @@ pub(super) mod tests {
         let code = [0; 768];
         for (target, lanes, shared) in [
             (rdna(HostGfx::Gfx10_3), 512, 1040),
-            (rdna(HostGfx::Gfx11), 64, 0),
+            (rdna(HostGfx::Gfx11), 512, 1040),
             (rdna(HostGfx::Gfx12), 512, 1040),
             (opts.target, 64, 40),
         ] {
@@ -724,6 +732,34 @@ pub(super) mod tests {
                 !ray_bin_offsets::matches_abi(&code, &changed),
                 "accepted {changed:?}"
             );
+        }
+    }
+
+    #[test]
+    fn rdna3_tier1_fast_shaders_are_registered_and_valid_spirv() {
+        const TIER1: [&str; 4] = [
+            "cascade",
+            "s13",
+            "vehicle_pixel_gfx12",
+            "vehicle_nodeform_pixel_gfx12",
+        ];
+        for name in TIER1 {
+            let shader = SHADERS
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name} missing from native::SHADERS"));
+            assert!(
+                shader.architectures.contains(&Architecture::Rdna3),
+                "{name} must be enabled for Architecture::Rdna3"
+            );
+            assert!(!shader.variants.is_empty(), "{name} has no SPIR-V variants");
+            for variant in shader.variants {
+                for (kind, bytes) in [("bytes", variant.bytes), ("validation", variant.validation)] {
+                    assert_eq!(bytes.len() % 4, 0, "{name} ({kind}) not 4-byte aligned");
+                    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                    assert_eq!(magic, 0x0723_0203, "{name} ({kind}) bad SPIR-V magic");
+                }
+            }
         }
     }
 }

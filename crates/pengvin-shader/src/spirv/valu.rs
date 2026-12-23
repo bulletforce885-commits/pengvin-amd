@@ -191,7 +191,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     pub(super) fn native_readfirstlane(&self) -> bool {
-        matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+        matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx11 | super::HostGfx::Gfx12)
             && self.opts.target.native_lanes()
             && !self.wave_halves
             && self.harness.is_none()
@@ -531,7 +531,7 @@ impl<'a> LoweringCtx<'a> {
                 if (self.opts.target.native_lanes() || self.nvidia_shapes)
                     && self.b.const_u32_val(s0) == Some(u32::MAX)
                 {
-                    let collapse = (matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+                    let collapse = (matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx11 | super::HostGfx::Gfx12)
                         && !self.w64.active())
                         || self.nvidia_shapes;
                     let result = if name == "v_mbcnt_lo_u32_b32" {

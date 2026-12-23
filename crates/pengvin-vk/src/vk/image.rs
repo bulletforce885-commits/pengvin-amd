@@ -1,6 +1,6 @@
 mod shadow;
 
-use std::collections::HashMap;
+use crate::fast_hash::FastMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pengvin_probe::Mutex;
@@ -507,9 +507,9 @@ pub fn view_format(image: &FormatInfo, view_dxgi: u32, attachment: bool, stencil
 }
 
 fn format_features(ctx: &VkContext, format: VkFormat) -> (VkFlags, VkFlags) {
-    static FEATURES: Mutex<Option<HashMap<VkFormat, (VkFlags, VkFlags)>>> = Mutex::new(None);
+    static FEATURES: Mutex<Option<FastMap<VkFormat, (VkFlags, VkFlags)>>> = Mutex::new(None);
     let mut cache = FEATURES.lock().unwrap_or_else(|e| e.into_inner());
-    *cache.get_or_insert_with(HashMap::new).entry(format).or_insert_with(|| {
+    *cache.get_or_insert_with(FastMap::default).entry(format).or_insert_with(|| {
         let mut props = VkFormatProperties::default();
         unsafe { (ctx.inst.get_physical_device_format_properties)(ctx.physical_device, format, &mut props) };
         (props.optimalTilingFeatures, props.linearTilingFeatures)
@@ -762,7 +762,7 @@ pub struct NativeImage {
     pub stencil_view: Option<VkImageView>,
     pub dsv_view: Option<VkImageView>,
 
-    storage_views: Mutex<HashMap<(u32, u32, VkFormat), VkImageView>>,
+    storage_views: Mutex<FastMap<(u32, u32, VkFormat), VkImageView>>,
     retile_views: Box<[std::sync::atomic::AtomicU64]>,
     paged: Option<Paged>,
     pub(crate) generated_hud: std::sync::OnceLock<Mutex<super::compose::floating::Generated>>,
@@ -1893,7 +1893,7 @@ impl NativeImage {
             depth_view: None,
             stencil_view: None,
             dsv_view: None,
-            storage_views: Mutex::new(HashMap::new()),
+            storage_views: Mutex::new(FastMap::default()),
             retile_views: (0..desc.mip_levels.max(1))
                 .map(|_| std::sync::atomic::AtomicU64::new(VK_NULL_HANDLE))
                 .collect(),

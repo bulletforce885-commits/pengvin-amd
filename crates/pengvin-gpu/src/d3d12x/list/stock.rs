@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use crate::fast_hash::FastMap;
 use std::sync::{LazyLock, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ const IDLE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Stock {
-    pools: HashMap<VkCommandBuffer, VkCommandPool>,
+    pools: FastMap<VkCommandBuffer, VkCommandPool>,
     free: BTreeMap<u32, VecDeque<(VkCommandBuffer, Instant)>>,
     used: Vec<(u32, VkCommandBuffer)>,
     stopping: bool,

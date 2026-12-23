@@ -10,6 +10,7 @@ const PROP_FOLIAGE_DEFERRED_MS: [u8; 32] = [
 pub(super) fn supported(opts: &ShaderOptions) -> bool {
     let target = &opts.target;
     target.native_lanes()
+        && (target.gfx != pengvin_shader::HostGfx::Gfx11 || target.gfx11_native_buffers)
         && target.declares_f32_flush()
         && target.native_mix_f16
         && target.turns

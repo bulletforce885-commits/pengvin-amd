@@ -1,4 +1,9 @@
+mod ahead;
 mod native_jobs;
+pub(crate) use native_jobs::prepare::assets;
+mod native_crt;
+mod native_tables;
+mod mixer;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -683,6 +688,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::watchdog::apply_asked(base, size);
         pengvin_game::weather::apply(base, size);
         pengvin_game::cull_area::apply(base, size);
+        if std::env::var_os("PENGVIN_FULL_REFLECTIONS").is_some_and(|v| v == "1") {
+            let placed = pengvin_game::raw_reflections::install(base, size, true, |_| false);
+            pengvin_gpu::d3d12x::discard_zero::full_reflections(placed);
+            tracing::info!(placed, "full-resolution reflections (PENGVIN_FULL_REFLECTIONS)");
+        }
         pengvin_game::entity_components::install(base, size);
         pengvin_game::console_preset::apply(base, size, graphics.preset.key());
     }
@@ -788,7 +798,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::table_copies::with_rewrite_batch,
     );
     pengvin_gpu::start_slot_map();
+    pengvin_game::table_copies::set_plain_by_sign(pengvin_gpu::plain_descriptors_by_sign);
     pengvin_game::table_copies::set_worker_pin(pengvin_gpu::topology::pin_background_worker);
+    pengvin_game::table_copies::set_frames_begun(pengvin_gpu::frames_begun);
     let tables_seen = unsafe {
         pengvin_game::table_copies::watch(
             base,
@@ -828,12 +840,29 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             // title thread runs yet.
             unsafe { crate::arena::place(base, &arena) }
                 .map_err(|refused| anyhow::anyhow!("the title's structure arena could not be hooked: {refused}"))?;
-            unsafe { native_jobs::install(base, hooks) }?;
+            unsafe { native_jobs::install(base, hooks, false) }?;
+            if std::env::var("PENGVIN_AHEAD").as_deref() == Ok("1") {
+                ahead::install(base);
+            }
         }
         None => tracing::warn!(
             %hash,
             "this build is not the retail one: the title's own stores to its memory-gate word are not hooked and nothing else watches them, so a wait on memory that only the title's CPU releases can stand forever"
         ),
+    }
+    // SAFETY: the title's DLLs are mapped and no title thread runs yet.
+    unsafe { native_crt::install() };
+    if hooks.is_some_and(|hooks| hooks.blake3 == pengvin_game::RETAIL_BLAKE3) {
+        // SAFETY: the title is mapped at `base`, its code is the one the routines were written for, and no thread of it runs.
+        unsafe { mixer::install(base) };
+    }
+    if tables_seen
+        && hooks.is_some_and(|hooks| hooks.blake3 == pengvin_game::RETAIL_BLAKE3)
+        && let Some(barriers) = native_tables::asked(std::env::var("PENGVIN_NATIVE_TABLES").ok().as_deref())
+    {
+        tracing::info!(barriers, "native_tables: enabled without aside/staged (PENGVIN_NATIVE_TABLES)");
+        // SAFETY: retail build verified, `table_copies::watch` succeeded (prologues untouched), and no title thread runs yet.
+        unsafe { native_tables::install(base, barriers) };
     }
     unsafe {
         pengvin_game::spin_fixes::install(base, size);
@@ -1119,8 +1148,29 @@ fn bind(exe: &Path, bytes: Vec<u8>, mode: Mode) -> Result<pengvin_loader::Native
     Ok(title)
 }
 
+/// `PENGVIN_JOIN_PAGES=1`: joins the title's and our heaps into 2 MiB pages while it plays.
+fn join_memory_pages() {
+    if std::env::var("PENGVIN_JOIN_PAGES").as_deref() != Ok("1") {
+        return;
+    }
+    let started = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "memory pages", 0, || {
+        let mut total = 0;
+        let error = pengvin_linux::huge_pages::keep(|done| {
+            if done.joined + done.refused > 0 {
+                total += done.joined;
+                tracing::info!(joined = done.joined, refused = done.refused, total_mib = total * 2, "memory pages: a pass");
+            }
+        });
+        tracing::warn!(%error, "memory pages: stopped");
+    });
+    if let Err(error) = started {
+        tracing::warn!(%error, "memory pages: not started");
+    }
+}
+
 fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<()> {
     title.main.promote_code_pages();
+    join_memory_pages();
     let base = title.main.image_base as usize;
     if crate::run::console::enabled() {
         anyhow::ensure!(crate::pengvin_menu::engine::installed(), "The console needs the settings hook");

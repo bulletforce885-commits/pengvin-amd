@@ -694,7 +694,12 @@ impl<'a> LoweringCtx<'a> {
             }
         };
 
-        let const_flags = self.b.const_u32(q.const_ray_flags);
+        let skip_aabbs = if self.opts.target.gfx == super::super::HostGfx::Gfx11 {
+            ray_flag::SKIP_AABBS
+        } else {
+            0
+        };
+        let const_flags = self.b.const_u32(q.const_ray_flags | skip_aabbs);
         let ray_flags = if let Some(df_reg) = q.dyn_ray_flags {
             let mut dyn_mask: u32 = 0xF7;
             for (set, conflicting) in [

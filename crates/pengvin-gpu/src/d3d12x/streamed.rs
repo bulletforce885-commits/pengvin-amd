@@ -10,6 +10,7 @@ use pengvin_formats::texture::{Layout, Texture};
 
 pub use crate::d3d12x::host_textures::Counts as HostCounts;
 pub use crate::d3d12x::host_textures::readback::{Plain, PlainLayout, ReadError};
+use crate::d3d12x::streamed_textures::{Op, burst};
 pub use crate::d3d12x::streamed_textures::handles::{HANDLE, is_handle};
 pub use crate::d3d12x::streamed_textures::kept::{Content, Room, Stats as KeptStats};
 pub use crate::d3d12x::streamed_textures::{Destination, Hold, Kind, Premise, Range, Unshown, UnshownWhy};
@@ -136,6 +137,16 @@ fn kept_given(texture: &HostTexture) -> bool {
     matches!(texture.shown(), Shown::Submitted | Shown::Made) && !texture.unwritten()
 }
 
+/// `PENGVIN_KEPT_CARD=1` (off by default): the kept textures' limit follows the card's own free memory. With 16 GB of RAM
+/// the RAM side (GTT) is always short, which held the limit at 0 and read every released texture again.
+static KEPT_CARD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    let on = std::env::var_os("PENGVIN_KEPT_CARD").is_some_and(|v| v == "1");
+    if on {
+        tracing::info!("streamed: kept textures follow the card's room, not the RAM side's (PENGVIN_KEPT_CARD=1)");
+    }
+    on
+});
+
 fn card_room(hosts: &HostTextures) -> Option<Room> {
     use crate::vk::ffi::VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     let ctx = hosts.ctx();
@@ -151,7 +162,7 @@ fn card_room(hosts: &HostTextures) -> Option<Room> {
     let spilled = blocks.spilled_block_bytes.saturating_sub(blocks.spilled_used_bytes);
     let growth = room.optional(physical);
     Some(Room {
-        growth,
+        growth: if *KEPT_CARD { room.optional_on_card(physical) } else { growth },
         card: room.reclaim(physical).saturating_sub(unused),
         spilled: if growth >= crate::vk::texture_heap::BLOCK {
             u64::MAX
@@ -892,6 +903,8 @@ impl Front {
             return submit(self);
         }
         debug_assert!(front().is_some_and(|f| std::ptr::addr_eq(f, self)));
+        // Asked for by a read that waits on these ops: none is left for a later frame.
+        let _whole = burst::whole();
         if let Err(res) = crate::d3d12x::sync::send_streamed_now() {
             tracing::warn!(res, "streamed: the ops' own prologue was not sent");
         }
@@ -1426,7 +1439,7 @@ impl Front {
     }
 
     fn queued(&self) -> bool {
-        self.model.queued()
+        self.model.queued() && !(burst::allowance() == Some(0) && self.model.only_held_back())
     }
 
     fn record(&self, retiler: &GpuRetiler, cmd: VkCommandBuffer) -> Recorded<'_> {
@@ -1436,7 +1449,14 @@ impl Front {
         self.hosts.heap().trim_spilled();
         let ops = {
             let _gate = locked(&self.gate);
-            self.model.take()
+            match burst::allowance() {
+                Some(uploads) => {
+                    let ops = self.model.take_part(uploads, |handle| self.views.showing(handle));
+                    burst::spent(ops.iter().filter(|op| matches!(op, Op::Upload { .. })).count());
+                    ops
+                }
+                None => self.model.take(),
+            }
         };
         self.hosts.record(&self.model, retiler, cmd, ops)
     }

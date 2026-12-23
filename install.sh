@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
+# Where PengVIn AMD is published. --radicle takes the original PengVIn's signed releases instead.
+home=https://github.com/bulletforce885-commits/pengvin-amd
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
 stable_base=bd66bedcb0c35edd55cee7e90a3a0a9e207dce47
@@ -464,7 +466,7 @@ main() {
   data=$data/PengVIn
   local src=$data/src build=$data/staging/source target=$data/staging/target pengvin=$data/current/pengvin mode=install report= tool release
   local branch=main option tip restore= history=false sources=false refresh=false synced=false opened=false store signed previous
-  local rad rad_shown typed clean=false host= fetch=git refs=refs/pengvin
+  local rad rad_shown typed clean=false host= radicle=false fetch=git refs=refs/pengvin
   local args=("$@")
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
@@ -481,6 +483,7 @@ main() {
         host=${option#*=}
         [[ $host =~ ^[A-Za-z0-9/] && $host != *[[:space:]]* ]] || stop "Invalid update address."
         ;;
+      --radicle) radicle=true ;;
       --fetch=*) fetch=${option#*=}; [[ -n $fetch ]] || stop "Invalid fetch command." ;;
       --restore=*)
         restore=${option#*=}
@@ -489,6 +492,8 @@ main() {
       *) stop "Unknown update option: $option" ;;
     esac
   done
+  # The experiment queue's --sources compares the original's releases.
+  [[ -n $host || $radicle == true || $sources == true ]] || host=$home
   typed=$(command -v rad) || typed=
   PATH=${RAD_HOME:-$HOME/.radicle}/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
   if [[ $mode != --check ]] && own_box; then
@@ -515,8 +520,8 @@ main() {
       mv -T "$src/target" "$target" 2>/dev/null || :
     fi
   fi
-  [[ $mode != install ]] || step "Looking for the latest signed release"
-  if [[ $refresh == true || $mode == --update && -z $restore || $mode == install && ! -d $store ]]; then
+  [[ $mode != install ]] || step "Looking for the latest release"
+  if [[ $refresh == true || $mode == --update && -z $restore || $mode == install && ( -n $host || ! -d $store ) ]]; then
     sync_release
     synced=true
   fi

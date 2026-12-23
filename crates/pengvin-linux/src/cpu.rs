@@ -184,13 +184,20 @@ impl Topology {
     }
 
     pub fn cores_in(&self, set: &CpuSet) -> usize {
-        let mut seen: Vec<CpuSet> = Vec::new();
-        for cpu in self.cpus.iter().filter(|c| set.contains(c.id)) {
-            if !seen.contains(&cpu.siblings) {
-                seen.push(cpu.siblings);
-            }
-        }
-        seen.len()
+        self.cores(set).len()
+    }
+
+    pub fn cores(&self, set: &CpuSet) -> Vec<CpuSet> {
+        let mut cores: Vec<_> = self
+            .cpus
+            .iter()
+            .filter_map(|cpu| {
+                let core = cpu.siblings.and(set);
+                (core.first() == Some(cpu.id)).then_some((cpu.highest_perf, core))
+            })
+            .collect();
+        cores.sort_by_key(|&(perf, _)| std::cmp::Reverse(perf));
+        cores.into_iter().map(|(_, core)| core).collect()
     }
 
     fn of_kind(&self, kind: Kind) -> CpuSet {

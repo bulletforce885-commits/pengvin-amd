@@ -59,9 +59,15 @@ const uint drawMode     = 13u;
 const uint resHeapSlot  = 15u;
 const uint sampHeapSlot = 16u;
 
+#ifdef PENGVIN_GFX11
+const uint raw32     = 0x30016facu;
+const uint unorm8x4  = 0x3002afacu;
+const uint snorm16x2 = 0x30018facu;
+#else
 const uint raw32     = 0x31016facu;
 const uint unorm8x4  = 0x31038facu;
 const uint snorm16x2 = 0x31018facu;
+#endif
 
 const uint F_BUF_RAW      = 0x00000009u;
 const uint F_BUF_SCALAR   = 0x00080009u;
@@ -71,7 +77,11 @@ const uint F_SAMPLE_2D_LZ = 0x00000011u;
 const uint F_SAMPLE_3D_LZ = 0x00000012u;
 const uint F_GATHER4_2D   = 0x00000041u;
 
+#ifdef PENGVIN_GFX11
+const uvec4 S_CLAMP_POINT_14 = uvec4(0x00000092u, 0x00c00000u, 0x04000000u, 0u);
+#else
 const uvec4 S_CLAMP_POINT_14 = uvec4(0x00000092u, 0x00c00000u, 0x14000000u, 0u);
+#endif
 
 const uint M24 = 0x00ffffffu;
 const uint H_MUL = 0x00c083c5u;
@@ -130,7 +140,11 @@ vec2 normDivide2(vec2 v, float mx, float inv) {
 
 Span structToRaw(uvec4 d) {
     uint stride = max(bitfieldExtract(d.y, 16, 14), 1u);
+#ifdef PENGVIN_GFX11
+    return uvec4(d.x, d.y & 65535u, d.z * stride, raw32);
+#else
     return uvec4(d.x, d.y & 0xc000ffffu, d.z * stride, (d.w & 0xcfffffffu) | 0x30000000u);
+#endif
 }
 
 Span table(uint slot, uint offset) {

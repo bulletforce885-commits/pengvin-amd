@@ -1015,7 +1015,7 @@ impl ShaderOptions {
     }
 
     fn compact_buffer_ops(&self) -> bool {
-        self.target.gfx != HostGfx::Gfx11 || self.stage == ShaderStage::Mesh && self.native_rdna3()
+        self.target.gfx != HostGfx::Gfx11 || self.native_rdna3()
     }
 
     pub fn from_native(prog: &NativeProgram) -> Self {

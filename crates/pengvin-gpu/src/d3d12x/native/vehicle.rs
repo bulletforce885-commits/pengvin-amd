@@ -15,7 +15,7 @@ pub(super) fn mesh_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
             && target.wave64 == Wave64::Paired
             && !target.mesh_via_compute
     } else {
-        target.native_lanes() && target.native_mix_f16 && target.turns && target.f2i_sat
+        target.native_lanes() && (target.gfx != pengvin_shader::HostGfx::Gfx11 || target.gfx11_native_buffers) && target.native_mix_f16 && target.turns && target.f2i_sat
     };
     supported
         && opts.wave64

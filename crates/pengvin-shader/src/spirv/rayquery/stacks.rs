@@ -37,7 +37,7 @@ fn gather_headers(code: &[u8], opts: &ShaderOptions) -> Option<[usize; 8]> {
         _ => return None,
     };
     let target = &opts.target;
-    (target.gfx == HostGfx::Gfx12
+    ((target.gfx == HostGfx::Gfx12 || (target.gfx == HostGfx::Gfx11 && target.gfx11_native_buffers))
         && target.native_lanes()
         && !target.nvidia_shapes
         && target.ray_nodes == RayNodes::Structures

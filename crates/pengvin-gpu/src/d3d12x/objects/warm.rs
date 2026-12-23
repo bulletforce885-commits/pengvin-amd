@@ -44,7 +44,18 @@ pub(in crate::d3d12x) fn memory_budget() -> usize {
     BUDGET.load(Ordering::Relaxed).max(16 << 20)
 }
 
+/// `PENGVIN_OBJECTS_WARM=<count>` (256..=16384): hold up to that many made objects whatever memory is available.
+/// By default the limit follows the available memory, which falls while the title streams: objects made at the
+/// start are then dropped before the title asks for them, and it makes them again in its frames.
+fn fixed_limit(value: &str) -> Option<usize> {
+    value.trim().parse().ok().filter(|count| (256..=16_384).contains(count))
+}
+
 fn object_limit() -> usize {
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(limit) = *FIXED.get_or_init(|| fixed_limit(&std::env::var("PENGVIN_OBJECTS_WARM").ok()?)) {
+        return limit;
+    }
     ((available() as usize / 64) / (64 << 10)).clamp(256, MAX_WARMED)
 }
 
@@ -443,6 +454,14 @@ mod tests {
             stage,
             link: Link { next_stage: VK_SHADER_STAGE_FRAGMENT_BIT, flags: 0x10 },
             subgroups: StageSubgroups { flags: 0x2, required_size },
+        }
+    }
+
+    #[test]
+    fn only_a_count_in_range_fixes_the_limit() {
+        assert_eq!(fixed_limit("8192"), Some(8192));
+        for off in ["", "0", "255", "16385", "x"] {
+            assert_eq!(fixed_limit(off), None, "{off}");
         }
     }
 

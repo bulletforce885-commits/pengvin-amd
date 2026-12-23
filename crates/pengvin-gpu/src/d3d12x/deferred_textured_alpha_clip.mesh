@@ -48,7 +48,7 @@ layout(location = 6) out f16vec4 attr4Hi[];
 #define Span uvec4
 const uint sceneTable = 8u, modelTable = 9u, uniformTable = 10u, streamsLow = 11u, streamsHigh = 12u,
            drawMode = 13u, matOffSlot = 14u, resHeapSlot = 15u;
-#ifdef PENGVIN_GFX12
+#if defined(PENGVIN_GFX12) || defined(PENGVIN_GFX11)
 const uint raw32 = 0x30016facu, unorm8x4 = 0x3002afacu, snorm16x2 = 0x30018facu;
 #else
 const uint raw32 = 0x31016facu, unorm8x4 = 0x31038facu, snorm16x2 = 0x31018facu;

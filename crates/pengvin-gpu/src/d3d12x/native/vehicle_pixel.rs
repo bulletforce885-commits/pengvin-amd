@@ -14,7 +14,8 @@ pub(super) fn matches_abi(opts: &ShaderOptions, vgprs: u16) -> bool {
     let target = &opts.target;
     target.native_lanes()
         && target.declares_f32_flush()
-        && (!target.quad_mask_word || target.gfx == pengvin_shader::HostGfx::Gfx12)
+        && (!target.quad_mask_word || matches!(target.gfx, pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12))
+        && (target.gfx != pengvin_shader::HostGfx::Gfx11 || target.gfx11_native_buffers)
         && target.native_mix_f16
         && target.turns
         && target.f2i_sat

@@ -3,7 +3,8 @@
 //! a word the CPU rewrites with its last sent value can keep the card's; and what the card writes
 //! never comes back to RAM.
 
-use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, btree_map::Entry};
+use crate::fast_hash::{FastMap, FastSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1300,14 +1301,14 @@ type Marked = Vec<(u64, u64, bool)>;
 
 /// The bytes of pages that may join an initialized piece, read before the CPU's writes are
 /// scanned, with the pool page each shows.
-type Baselines = HashMap<u64, ((u64, u64), Vec<u8>)>;
+type Baselines = FastMap<u64, ((u64, u64), Vec<u8>)>;
 
 /// What a `Taken` earlier in a bind would wipe from the source of a later `Joined`, and the
 /// sources the bind gives a new piece.
 #[derive(Default)]
 struct Kept {
-    slots: HashMap<u64, (u32, (u64, u64))>,
-    initialized: HashSet<u64>,
+    slots: FastMap<u64, (u32, (u64, u64))>,
+    initialized: FastSet<u64>,
     fresh: Ranges,
     owed: Ranges,
 }
@@ -1506,7 +1507,7 @@ impl Pages {
     }
 
     fn baselines(&self, changes: &[Change], title: &dyn Title) -> Baselines {
-        let mut read = Baselines::new();
+        let mut read = Baselines::default();
         if self.initialized.0.is_empty() {
             return read;
         }

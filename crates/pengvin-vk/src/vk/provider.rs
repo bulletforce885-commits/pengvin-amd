@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use crate::fast_hash::FastMap;
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -398,9 +399,9 @@ struct Shown {
     pieces: Ranges<(VkDeviceMemory, u64)>,
     /// Bytes of the pieces bound after the bind that published `card` and `pieces`.
     piece_bytes: u64,
-    stores: HashMap<Store, u64>,
+    stores: FastMap<Store, u64>,
     window: Option<PoolWindow>,
-    pools: HashMap<u64, Pool>,
+    pools: FastMap<u64, Pool>,
     last_pool: Cell<Option<(u64, u64, u64)>>,
 }
 

@@ -96,6 +96,14 @@ impl HeapBudget {
         sample.card_free(self.free).saturating_sub(self.reserve)
     }
 
+    /// [`Self::optional`] for bytes that live on the card alone: a full RAM side (`gtt_deficit`) takes none of this room.
+    pub fn optional_on_card(self, sample: BudgetSample) -> u64 {
+        if sample.displaced() != 0 {
+            return 0;
+        }
+        sample.card_free(self.free).saturating_sub(self.reserve)
+    }
+
     pub fn reclaim(self, sample: BudgetSample) -> u64 {
         self.reserve.saturating_add(self.over).saturating_sub(sample.card_free(self.free))
             .max(sample.displaced())
@@ -247,5 +255,29 @@ impl Load {
             deepest = deepest.max(before.min(after[i]) - open);
         }
         deepest
+    }
+}
+
+#[cfg(test)]
+mod card_only_tests {
+    use super::*;
+
+    #[test]
+    fn a_full_ram_side_leaves_the_cards_own_room() {
+        let sample = BudgetSample {
+            vram_total: 8176 * MIB,
+            vram_used: 5271 * MIB,
+            gtt_total: 7924 * MIB,
+            gtt_used: 5898 * MIB,
+            ..BudgetSample::default()
+        };
+        let heap = HeapBudget::new(8176 * MIB, 7616 * MIB, 5271 * MIB, 0);
+        assert!(sample.gtt_deficit() > 0);
+        assert_eq!(heap.optional(sample), 0);
+        assert_eq!(heap.optional_on_card(sample), (7616 - 5271 - 1280) * MIB);
+        let evicting = BudgetSample { evicted_vram: 64 * MIB, ..sample };
+        assert_eq!(heap.optional_on_card(evicting), 0);
+        let full = BudgetSample { vram_used: 7000 * MIB, ..sample };
+        assert_eq!(HeapBudget::new(8176 * MIB, 7616 * MIB, 7000 * MIB, 0).optional_on_card(full), 0);
     }
 }

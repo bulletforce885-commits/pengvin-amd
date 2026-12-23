@@ -9,7 +9,7 @@ const DEFORMABLE_RIGID_SKINNING: [u8; 32] = [
 
 fn supported(t: &Target) -> bool {
     match t.addresses {
-        Addresses::Identity => t.native_lanes() && t.turns && t.declares_f32_flush(),
+        Addresses::Identity => t.native_lanes() && t.turns && t.declares_f32_flush() && (t.gfx != pengvin_shader::HostGfx::Gfx11 || t.gfx11_native_buffers),
         Addresses::Rebased => t.nvidia_shapes,
     }
 }

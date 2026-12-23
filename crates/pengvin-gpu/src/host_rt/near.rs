@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::fast_hash::FastMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -133,8 +133,8 @@ fn transformed(m: &[f32; 12], b: Box3) -> Box3 {
 
 #[derive(Default)]
 pub(crate) struct Near {
-    seen: HashMap<u64, Instant>,
-    read: HashMap<u64, Instant>,
+    seen: FastMap<u64, Instant>,
+    read: FastMap<u64, Instant>,
     generation: u64,
 }
 

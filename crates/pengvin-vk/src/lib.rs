@@ -25,6 +25,7 @@ pub mod d3d12x {
     pub mod accounts;
     pub mod discard_zero;
     pub mod usage;
+    pub mod vram_ladder;
 }
 
 pub const AT_DEVICE_LOSS: &str = "at the device's loss";

@@ -1128,10 +1128,36 @@ pub fn uploads_done_through(upto: u64) -> bool {
     store(|s| s.done_through(upto))
 }
 
-/// Keeps `thing` until the submissions active now have finished, then drops it (on whichever
-/// thread retires them: its drop must be quick).
+/// `PENGVIN_FENCE_OPEN=1` (off by default): makes `after_active_submits` (used by the pager's
+/// `reuse_fence`) wait for command lists still open/recording or queued in `queue.rs` as well as
+/// already-submitted GPU work (`sync::retire_unsent`), closing the reuse window for deferred or
+/// coalesced lists.
+fn fence_open() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("PENGVIN_FENCE_OPEN").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "pager vram: reuse fence waits for open and queued command lists (PENGVIN_FENCE_OPEN=1)"
+            );
+        }
+        on
+    })
+}
+
+fn after_active_submits_with<T: Send + 'static>(thing: T, include_open: bool) {
+    if include_open {
+        crate::d3d12x::sync::retire_unsent(thing);
+    } else {
+        crate::d3d12x::sync::retire_submitted(thing);
+    }
+}
+
+/// Keeps `thing` until the submissions active now have finished (and, under
+/// `PENGVIN_FENCE_OPEN=1`, until lists begun by now, open or closed, were sent and finished, or let go), then drops it
+/// (on whichever thread retires them: its drop must be quick).
 pub fn after_active_submits<T: Send + 'static>(thing: T) {
-    crate::d3d12x::sync::retire_submitted(thing);
+    after_active_submits_with(thing, fence_open());
 }
 
 pub fn counts() -> Counts {
@@ -1795,5 +1821,64 @@ mod tests {
         let next = s.drain_slab_blocks();
         assert_eq!(next, vec![B + 2 * BLOCK, B + 3 * BLOCK, B + 4 * BLOCK]);
         assert_eq!(s.draining_slab, Some(1));
+    }
+
+    #[test]
+    fn fence_open_holds_reuse_while_open_command_list_remains_unsubmitted() {
+        use std::sync::Arc;
+
+        struct Mark(Arc<AtomicBool>);
+        impl Drop for Mark {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let cmd: crate::vk::ffi::VkCommandBuffer = 0x7700_0001;
+        let turn = crate::d3d12x::sync::opened(cmd);
+        assert_ne!(turn, 0);
+
+        let done_off = Arc::new(AtomicBool::new(false));
+        let done_on = Arc::new(AtomicBool::new(false));
+
+        after_active_submits_with(Mark(Arc::clone(&done_off)), false);
+        after_active_submits_with(Mark(Arc::clone(&done_on)), true);
+
+        // While `cmd` is still open (recorded/deferred, not yet submitted), sweep retirement:
+        crate::d3d12x::sync::retire_passed::<Mark>(&[cmd], |m| {
+            Arc::ptr_eq(&m.0, &done_off) || Arc::ptr_eq(&m.0, &done_on)
+        });
+
+        // Without `PENGVIN_FENCE_OPEN=1`, `retire_submitted` already released it (would fail if
+        // we required waiting for open lists).
+        assert!(
+            done_off.load(Ordering::Acquire),
+            "without PENGVIN_FENCE_OPEN, retire_submitted does not wait for open lists"
+        );
+        // With `PENGVIN_FENCE_OPEN=1`, `retire_since` holds it until `cmd` is closed/abandoned.
+        assert!(
+            !done_on.load(Ordering::Acquire),
+            "with PENGVIN_FENCE_OPEN, reuse fence must wait while open list is still recording"
+        );
+
+        // Closed and not sent, it can still run.
+        crate::d3d12x::sync::closed(cmd);
+        let done_closed = Arc::new(AtomicBool::new(false));
+        after_active_submits_with(Mark(Arc::clone(&done_closed)), true);
+        crate::d3d12x::sync::retire_passed::<Mark>(&[cmd], |m| {
+            Arc::ptr_eq(&m.0, &done_on) || Arc::ptr_eq(&m.0, &done_closed)
+        });
+        assert!(!done_on.load(Ordering::Acquire), "let go before the closed list was sent");
+        assert!(!done_closed.load(Ordering::Acquire), "let go with a list closed before it unsent");
+
+        crate::d3d12x::sync::abandoned(cmd, turn);
+        crate::d3d12x::sync::retire_passed::<Mark>(&[cmd], |m| {
+            Arc::ptr_eq(&m.0, &done_on) || Arc::ptr_eq(&m.0, &done_closed)
+        });
+        assert!(done_closed.load(Ordering::Acquire));
+        assert!(
+            done_on.load(Ordering::Acquire),
+            "with PENGVIN_FENCE_OPEN, reuse fence releases once open list finishes"
+        );
     }
 }

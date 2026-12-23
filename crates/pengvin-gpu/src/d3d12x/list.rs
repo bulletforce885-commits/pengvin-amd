@@ -3402,7 +3402,7 @@ impl CommandList {
             if let Some(descriptors) = lighting {
                 push_words(vk, cmd, 8 * 4, descriptors);
             }
-            let programs = marks::enabled().then(|| held.bound.programs());
+            let programs = marks::compute_enabled().then(|| held.bound.programs());
             let root = programs.map(|_| compute_push_words_from(&self.cmd_pushed, None));
             self.emit_call(vk, cmd, call, programs, root.as_ref());
             self.kept.push(held);
@@ -3452,7 +3452,7 @@ impl CommandList {
         };
         let special = held.bound.compute_special;
         let c2_program = if special { held.bound.programs()[0] } else { 0 };
-        let programs = marks::enabled().then(|| held.bound.programs());
+        let programs = marks::compute_enabled().then(|| held.bound.programs());
         if special
             && c2_program == crate::external::rr::REFLECTIONS
             && crate::external::rr::record(self.cmd, self.compute_user[4], self.compute_user[5], crate::host_rt::parts::Part::Reflections, |_| {})

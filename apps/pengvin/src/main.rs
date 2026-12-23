@@ -1,3 +1,4 @@
+mod amd_defaults;
 mod arena;
 mod benchmark;
 mod census;
@@ -96,7 +97,7 @@ Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 anothe
     /// `current` link to it, and the application shortcut that starts `pengvin gui` from there.
     #[cfg(feature = "launcher")]
     Install(install::Args),
-    #[command(about = "Build and install the latest signed source from Radicle.")]
+    #[command(about = "Build and install the latest source from the update host (PengVIn AMD on GitHub by default).")]
     #[command(after_help = "\
 Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds the lock, 20 fetch, 30 the source checkout, 40 build.")]
     #[cfg(feature = "launcher")]
@@ -230,6 +231,8 @@ fn maps_the_title() -> bool {
 }
 
 fn main() -> ExitCode {
+    // SAFETY: nothing has started a thread yet.
+    unsafe { amd_defaults::apply() };
     let helper = std::env::args_os().nth(1);
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
         pengvin_win32::steam_overlay::serve();

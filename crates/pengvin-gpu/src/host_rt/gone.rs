@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use crate::fast_hash::FastMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
@@ -200,7 +201,7 @@ impl<T> Recent<T> {
 #[derive(Default)]
 pub(crate) struct Gones {
     by: Recent<Kept>,
-    live: HashMap<u64, u64>,
+    live: FastMap<u64, u64>,
 }
 
 impl Gones {

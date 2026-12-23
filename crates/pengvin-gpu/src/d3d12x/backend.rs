@@ -1991,6 +1991,7 @@ impl VkBackend {
         title_frame: u64,
         timing: Option<(crate::frame::QueuedPresent, u64)>,
         retired: &mut Vec<Arc<crate::vk::NativeImage>>,
+        mut breakdown: Option<&mut crate::vk::swapchain::PresentBreakdown>,
     ) -> Option<bool> {
         if planes.is_empty() && timing.is_none() {
             return None;
@@ -2040,7 +2041,15 @@ impl VkBackend {
             if let Some((w, h)) = pengvin_win32::window::client_size() {
                 presenter.resize(w, h);
             }
-            return match presenter.present_sampled(frame, planes, output, title_frame, &mut attempt, retired) {
+            return match presenter.present_sampled_timed(
+                frame,
+                planes,
+                output,
+                title_frame,
+                &mut attempt,
+                retired,
+                breakdown.as_deref_mut(),
+            ) {
                 Ok(true) => {
                     if let Some(at) = presenter.start_refreshes() {
                         refresh::schedule(at);
@@ -2318,6 +2327,21 @@ const PRESENTS_TOLD_EVERY: u64 = 500;
 
 const PRESENT_STEPS: bool = cfg!(feature = "diagnostics");
 
+/// `PENGVIN_STALL_WATCH=<ms>` (off by default): a present, a wait before one or a submission is
+/// reported from this long on, 10 ms at least.
+static STALL_US: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+    let ms: u64 = std::env::var("PENGVIN_STALL_WATCH").ok()?.parse().ok()?;
+    (ms != 0).then(|| ms.max(10) * 1000)
+});
+
+pub(super) fn stall_us() -> Option<u64> {
+    *STALL_US
+}
+
+fn present_steps() -> bool {
+    PRESENT_STEPS || STALL_US.is_some()
+}
+
 struct PresentSteps {
     at: Option<(std::time::Instant, std::time::Instant)>,
     steps: Vec<(&'static str, u64)>,
@@ -2325,7 +2349,7 @@ struct PresentSteps {
 
 impl PresentSteps {
     fn start() -> Self {
-        if !PRESENT_STEPS {
+        if !present_steps() {
             return Self { at: None, steps: Vec::new() };
         }
         let now = std::time::Instant::now();
@@ -2353,7 +2377,7 @@ pub(crate) struct SlowPresent {
 }
 
 pub(crate) fn slow_present(told: bool, total_us: u64, steps: &[(&'static str, u64)]) -> Option<SlowPresent> {
-    if !told && total_us < SLOW_PRESENT_US {
+    if !told && total_us < stall_us().unwrap_or(SLOW_PRESENT_US) {
         return None;
     }
     let mut by_time = steps.to_vec();
@@ -2397,6 +2421,7 @@ pub(crate) fn present_planes(
     crate::d3d12x::readback::report();
     clock.mark("refused");
     let mut presented = false;
+    let mut present_bd = present_steps().then(crate::vk::swapchain::PresentBreakdown::default);
     if let Some(vk) = get() {
         let mut waits = waits.to_vec();
         waits.extend(crate::d3d12x::sync::last_point(lane));
@@ -2433,7 +2458,7 @@ pub(crate) fn present_planes(
             (splash.as_slice(), None)
         };
         let mut retired = crate::splash::take_retired();
-        let present_opaque = vk.present_native(&frame, present_planes, output, title_frame, timing, &mut retired);
+        let present_opaque = vk.present_native(&frame, present_planes, output, title_frame, timing, &mut retired, present_bd.as_mut());
         crate::splash::keep_retired(retired);
         presented = present_opaque.is_some();
         clock.mark("present");
@@ -2472,7 +2497,7 @@ pub(crate) fn present_planes(
         stop_at_present_limit();
     }
     static WORST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let worst = if PRESENT_STEPS {
+    let worst = if present_steps() {
         static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         let now = std::time::Instant::now();
         let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
@@ -2529,7 +2554,7 @@ pub(crate) fn present_planes(
         }
         clock.mark("vs_wave_reasons");
     }
-    if PRESENT_STEPS && let Some(slow) = slow_present(told, clock.total_us(), &clock.steps) {
+    if present_steps() && let Some(slow) = slow_present(told, clock.total_us(), &clock.steps) {
         static LAST_SLOW: Mutex<Option<u64>> = Mutex::new(None);
         static SKIPPED: AtomicU64 = AtomicU64::new(0);
         static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -2543,12 +2568,16 @@ pub(crate) fn present_planes(
             *last = Some(now_us);
         }
         let skipped = SKIPPED.swap(0, Ordering::Relaxed);
+        let bd = present_bd.unwrap_or_default();
         tracing::info!(
             frame = n,
             told,
             total_ms = clock.total_us() as f64 / 1000.0,
             slowest = slow.slowest,
             slowest_ms = slow.slowest_us as f64 / 1000.0,
+            present_acquire_ms = format_args!("{:.2}", bd.acquire_us as f64 / 1000.0),
+            present_compose_ms = format_args!("{:.2}", bd.compose_us as f64 / 1000.0),
+            present_queue_ms = format_args!("{:.2}", bd.queue_present_us as f64 / 1000.0),
             steps = %slow.listed,
             skipped,
             "d3d12x present steps"

@@ -1,6 +1,6 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use smallvec::SmallVec;
@@ -29,6 +29,133 @@ const QUEUE_IIDS: [Iid; 4] = [
 
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 const PAGE: u64 = 64 << 10;
+
+/// `PENGVIN_QUEUE_STATS=1` (off by default): records per-frame queue send time on the present
+/// thread vs other threads (`enqueue_all`, `flush_at_queue_point`, `submit_retaining_fences`)
+/// together with `sync::unsent_stats()`, logged every 500 presents. Zero cost when off.
+static QUEUE_STATS_ON: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("PENGVIN_QUEUE_STATS").is_some_and(|v| v == "1"));
+
+#[inline]
+pub(super) fn stats_enabled() -> bool {
+    *QUEUE_STATS_ON
+}
+
+const QUEUE_STATS_WINDOW: u64 = 500;
+
+struct SendBucket {
+    enqueue_ns: AtomicU64,
+    enqueue_calls: AtomicU64,
+    flush_ns: AtomicU64,
+    submit_ns: AtomicU64,
+    exec_calls: AtomicU64,
+}
+
+impl SendBucket {
+    const fn new() -> Self {
+        Self {
+            enqueue_ns: AtomicU64::new(0),
+            enqueue_calls: AtomicU64::new(0),
+            flush_ns: AtomicU64::new(0),
+            submit_ns: AtomicU64::new(0),
+            exec_calls: AtomicU64::new(0),
+        }
+    }
+
+    fn take(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.enqueue_ns.swap(0, Ordering::Relaxed),
+            self.enqueue_calls.swap(0, Ordering::Relaxed),
+            self.flush_ns.swap(0, Ordering::Relaxed),
+            self.submit_ns.swap(0, Ordering::Relaxed),
+            self.exec_calls.swap(0, Ordering::Relaxed),
+        )
+    }
+}
+
+struct QueueStats {
+    present_tid: AtomicU32,
+    frames: AtomicU64,
+    title: SendBucket,
+    other: SendBucket,
+}
+
+impl QueueStats {
+    const fn new() -> Self {
+        Self {
+            present_tid: AtomicU32::new(0),
+            frames: AtomicU64::new(0),
+            title: SendBucket::new(),
+            other: SendBucket::new(),
+        }
+    }
+
+    #[inline]
+    fn bucket_for(&self, tid: u32) -> &SendBucket {
+        let ptid = self.present_tid.load(Ordering::Relaxed);
+        if ptid != 0 && tid == ptid { &self.title } else { &self.other }
+    }
+
+    #[inline]
+    fn record_enqueue(&self, tid: u32, ns: u64) {
+        let b = self.bucket_for(tid);
+        b.enqueue_ns.fetch_add(ns, Ordering::Relaxed);
+        b.enqueue_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_exec(&self, tid: u32, flush_ns: u64, submit_ns: u64) {
+        let b = self.bucket_for(tid);
+        b.flush_ns.fetch_add(flush_ns, Ordering::Relaxed);
+        b.submit_ns.fetch_add(submit_ns, Ordering::Relaxed);
+        b.exec_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_present(&self, tid: u32) {
+        self.present_tid.store(tid, Ordering::Relaxed);
+        let frames = self.frames.fetch_add(1, Ordering::Relaxed) + 1;
+        if frames.is_multiple_of(QUEUE_STATS_WINDOW) {
+            let (t_enq, t_ec, t_fl, t_sub, t_xc) = self.title.take();
+            let (o_enq, o_ec, o_fl, o_sub, o_xc) = self.other.take();
+            let unsent = sync::unsent_stats();
+            let [table_images, table_plain, table_plain_fast, table_ns] =
+                super::slot_map::take_table_stats();
+            let [resolve_hits, resolve_gen_misses, resolve_conflict_misses] =
+                super::slot_map::take_resolve_cache_stats();
+            let marked_calls = super::marks::marked_calls();
+            let div = (QUEUE_STATS_WINDOW as f64) * 1_000_000.0;
+            tracing::info!(
+                frames = QUEUE_STATS_WINDOW,
+                title_enqueue_ms = format_args!("{:.3}", t_enq as f64 / div),
+                title_enqueue_calls = t_ec,
+                title_flush_ms = format_args!("{:.3}", t_fl as f64 / div),
+                title_submit_ms = format_args!("{:.3}", t_sub as f64 / div),
+                title_exec_calls = t_xc,
+                other_enqueue_ms = format_args!("{:.3}", o_enq as f64 / div),
+                other_enqueue_calls = o_ec,
+                other_flush_ms = format_args!("{:.3}", o_fl as f64 / div),
+                other_submit_ms = format_args!("{:.3}", o_sub as f64 / div),
+                other_exec_calls = o_xc,
+                unsent_lists = unsent.lists,
+                unsent_oldest_ms = unsent.oldest_ms,
+                unsent_items = unsent.items,
+                unsent_capped = unsent.capped,
+                unsent_pushed = unsent.pushed,
+                marked_calls,
+                table_images,
+                table_plain,
+                table_plain_fast,
+                table_drain_ms = format_args!("{:.3}", table_ns as f64 / div),
+                resolve_hits,
+                resolve_gen_misses,
+                resolve_conflict_misses,
+                "queue: send stats (ms/frame)"
+            );
+        }
+    }
+}
+
+static QUEUE_STATS: QueueStats = QueueStats::new();
 
 #[repr(C)]
 struct CommandQueue {
@@ -926,9 +1053,14 @@ fn enqueue_all(q: &CommandQueue, mut pending: SmallVec<[Pending; 1]>) {
         }
     }
     let key = q as *const CommandQueue as usize;
+    // A present waits for the screen and stays on its thread: it is no cost of sending.
+    let started = (stats_enabled() && !pending.iter().any(|p| matches!(p.op, Op::Present(..)))).then(Instant::now);
     let mut order = order();
     take_in(&mut order, key, q.lane, pending);
     drain(order);
+    if let Some(t0) = started {
+        QUEUE_STATS.record_enqueue(pengvin_linux::thread::tid(), t0.elapsed().as_nanos() as u64);
+    }
 }
 
 fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterator<Item = Pending>) {
@@ -1148,7 +1280,15 @@ fn drain(mut order: OrderGuard) {
                         });
                         order = unlocked(order, key, || {
                             let _submitting = crate::um::bind_stats::submitting();
+                            let watched = backend::stall_us().map(|least| (least, std::time::Instant::now()));
                             crate::um::flush_at_queue_point();
+                            if let Some((least, started)) = watched {
+                                let flush_us = started.elapsed().as_micros() as u64;
+                                let hold_us = timing.as_ref().map_or(0, |(_, hold_ns)| *hold_ns / 1000);
+                                if hold_us.max(flush_us) >= least {
+                                    tracing::info!(title_frame, hold_us, flush_us, "queue: a slow wait before a present");
+                                }
+                            }
                             let shown = backend::present_planes(
                                 &planes,
                                 title_frame,
@@ -1609,7 +1749,12 @@ fn execute_now(
     feed: sync::QueuedFeed,
 ) -> Option<(VkSemaphore, u64)> {
     let _submitting = crate::um::bind_stats::submitting();
+    let stats = stats_enabled();
+    let watched = backend::stall_us().map(|least| (least, std::time::Instant::now()));
+    let t_flush = stats.then(Instant::now);
     crate::um::flush_at_queue_point();
+    let flush_ns = t_flush.map_or(0, |t| t.elapsed().as_nanos() as u64);
+    let flushed = watched.map(|(_, started)| started.elapsed());
     let a8_copy = staged.is_some();
     let cmd_count = cmds.len();
     let mut fences = fences;
@@ -1627,7 +1772,21 @@ fn execute_now(
         .zip(&sem_bufs)
         .map(|(s, sems)| sync::SignalSegment { cmd_end: s.cmd_end, signals: sems })
         .collect();
+    let t_submit = stats.then(Instant::now);
     let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, &sync_segments, mark, feed);
+    if let Some(t) = t_submit {
+        QUEUE_STATS.record_exec(
+            pengvin_linux::thread::tid(),
+            flush_ns,
+            t.elapsed().as_nanos() as u64,
+        );
+    }
+    if let Some(((least, started), flushed)) = watched.zip(flushed) {
+        let us = started.elapsed().as_micros() as u64;
+        if us >= least {
+            tracing::info!(us, flush_us = flushed.as_micros() as u64, lane, cmds = cmd_count, merged_ops, "queue: a slow submission");
+        }
+    }
     finish_execute_signals(
         sent.is_ok(),
         segments,
@@ -1784,7 +1943,7 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
     let q = queue(this);
     let lists = unsafe { std::slice::from_raw_parts(lists_ptr, count as usize) };
     let mut pending = SmallVec::<[Pending; 1]>::new();
-    let mut batch = Vec::with_capacity(lists.len());
+    let mut batch = sync::take_cmd_vec(lists.len());
     let mut hold = None;
     let mut draws = 0;
     for &l in lists {
@@ -2043,6 +2202,9 @@ extern "win64" fn present(
     }
     crate::frame::scripted_present();
     let title_frame = crate::frame::current();
+    if stats_enabled() {
+        QUEUE_STATS.on_present(pengvin_linux::thread::tid());
+    }
     if crate::frame_generation_running() {
         super::floating_ui::present(&resolved, title_frame);
     }
@@ -2062,7 +2224,7 @@ extern "win64" fn present(
         && let Some(call) = timing.as_mut().and_then(crate::frame::PresentCall::queued)
     {
         if let Some(vk) = backend::get() {
-            let _ = vk.present_native(&crate::frame::FrameContext::default(), &[], crate::vk::compose::Output::Sdr, title_frame, Some((call, 0)), &mut Vec::new());
+            let _ = vk.present_native(&crate::frame::FrameContext::default(), &[], crate::vk::compose::Output::Sdr, title_frame, Some((call, 0)), &mut Vec::new(), None);
         } else {
             drop(call.begin(0));
         }
@@ -3459,5 +3621,19 @@ mod tests {
         assert_eq!(boundary, mark.boundary());
         assert_eq!(steps, 3, "all three original execute steps remain recorded");
         assert_eq!(submits, vec![vec![3]], "trace records one physical submit with three command buffers");
+    }
+
+    #[test]
+    fn queue_stats_separates_present_thread_from_other_threads() {
+        let stats = QueueStats::new();
+        stats.on_present(1001);
+        stats.record_enqueue(1001, 500_000);
+        stats.record_exec(1001, 100_000, 300_000);
+        stats.record_enqueue(2002, 700_000);
+        stats.record_exec(2002, 50_000, 400_000);
+
+        assert_eq!(stats.title.take(), (500_000, 1, 100_000, 300_000, 1));
+        assert_eq!(stats.other.take(), (700_000, 1, 50_000, 400_000, 1));
+        assert_eq!(stats.title.take(), (0, 0, 0, 0, 0));
     }
 }

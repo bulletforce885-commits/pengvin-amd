@@ -35,6 +35,7 @@ pub mod phone_exposure;
 pub mod recording_threads;
 pub mod pool_sizes;
 pub mod render_phases;
+pub mod raw_reflections;
 pub mod resolution;
 pub mod rt_local_shadows;
 pub mod script_heap;

@@ -2970,7 +2970,7 @@ fn native_typed_unaligned_offset_lowering() {
         ("gfx11", 6, ShaderOptions { target: Target { gfx: HostGfx::Gfx11, gfx11_native_buffers: true, ..Target::default() }, ..ShaderOptions::default() }),
     ] {
         // GFX12 gives an access by index with no vector or scalar offset the card's strided op first.
-        let strided = |by_index: bool| usize::from(by_index && label == "gfx12");
+        let strided = |by_index: bool| usize::from(by_index && matches!(label, "gfx11" | "gfx12"));
         for (case, prog, by_index) in [
             ("mubuf_idxen_aligned", mubuf(3, true, false, 0, 128), true),
             ("mubuf_store_idxen_aligned", mubuf(7, true, false, 0, 128), true),

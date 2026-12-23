@@ -99,14 +99,28 @@ shaders! {
     cascade("cascade.mesh", ["-g0"]) {
         stage: Mesh(Grid, F32),
         matches: cascade::matches,
-        architectures: &[Architecture::Rdna2, Architecture::Rdna4, Architecture::Nvidia],
+        architectures: &[Architecture::Rdna2, Architecture::Rdna3, Architecture::Rdna4, Architecture::Nvidia],
         lds_dwords: 0,
         uses_raw_desc: false,
     }
     vehicle("vehicle.mesh", []) {
         stage: Mesh,
         matches: vehicle::matches,
-        architectures: &[Architecture::Rdna4],
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+    vehicle_skin4_gfx11("vehicle.mesh", ["-DPENGVIN_SKIN4"]) {
+        stage: Mesh,
+        matches: vehicle_skin4_gfx103::matches,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+    vehicle_nodeform_gfx11("vehicle.mesh", ["-DPENGVIN_NO_DEFORM"]) {
+        stage: Mesh,
+        matches: vehicle_nodeform_gfx103::matches,
+        architectures: &[Architecture::Rdna3],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
@@ -166,17 +180,31 @@ shaders! {
         lds_dwords: 0,
         uses_raw_desc: true,
     }
+    vehicle_pixel_gfx11("vehicle.frag", ["-DPENGVIN_GFX11"]) {
+        stage: Pixel(Quad, F32),
+        matches: vehicle_pixel::matches,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+    vehicle_nodeform_pixel_gfx11("vehicle.frag", ["-DPENGVIN_GFX11", "-DPENGVIN_NO_DEFORM"]) {
+        stage: Pixel(Quad, F32),
+        matches: vehicle_nodeform_pixel::matches,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
     vehicle_pixel_gfx12("vehicle.frag", ["-DPENGVIN_GFX12"]) {
         stage: Pixel(Quad, F32),
         matches: vehicle_pixel::matches,
-        architectures: &[Architecture::Rdna4],
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
     vehicle_nodeform_pixel_gfx12("vehicle.frag", ["-DPENGVIN_GFX12", "-DPENGVIN_NO_DEFORM"]) {
         stage: Pixel(Quad, F32),
         matches: vehicle_nodeform_pixel::matches,
-        architectures: &[Architecture::Rdna4],
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
@@ -199,11 +227,12 @@ shaders! {
         automatic: true,
     }
 
-    ray_bin_offsets("ray_bin_offsets.comp", []) {
+    ray_bin_offsets("ray_bin_offsets.comp", ["-DPARALLEL_TILES"]) {
         stage: Compute(Raw, Integer),
         matches: ray_bin_offsets::matches,
         architectures: &[Architecture::Rdna3],
-        lds_dwords: 0,
+        workgroup_size: [512, 1, 1],
+        lds_dwords: 2 * 8 * 64 + 2 * 8,
         uses_raw_desc: true,
         automatic: true,
     }
@@ -255,7 +284,7 @@ shaders! {
     s13("s13.comp", []) {
         stage: Compute(Hybrid, F32),
         matches: s13::matches,
-        architectures: &[Architecture::Rdna4, Architecture::Nvidia],
+        architectures: &[Architecture::Rdna3, Architecture::Rdna4, Architecture::Nvidia],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
@@ -439,6 +468,25 @@ shaders! {
         explicit: true,
     }
 
+    deferred_textured_alpha_clip_mesh_gfx11("deferred_textured_alpha_clip.mesh", ["-DPENGVIN_GFX11"]) {
+        stage: Mesh,
+        matches: deferred_textured_alpha_clip_mesh::matches,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        explicit: true,
+    }
+
+    deferred_textured_alpha_clip_pixel_gfx11("deferred_textured_alpha_clip.frag", ["-DPENGVIN_GFX11"]) {
+        stage: Pixel,
+        matches: deferred_textured_alpha_clip_pixel::matches,
+        architectures: &[Architecture::Rdna3],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        uses_demote: true,
+        explicit: true,
+    }
+
     deferred_textured_alpha_clip_mesh_gfx12("deferred_textured_alpha_clip.mesh", ["-DPENGVIN_GFX12"]) {
         stage: Mesh,
         matches: deferred_textured_alpha_clip_mesh::matches,
@@ -462,6 +510,14 @@ shaders! {
         stage: Mesh,
         matches: deferred_textured_terrain_normal_tint_mesh::matches,
         architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    deferred_textured_terrain_normal_tint_mesh_gfx11("deferred_textured_terrain_normal_tint.mesh", ["-DPENGVIN_GFX11"]) {
+        stage: Mesh,
+        matches: deferred_textured_terrain_normal_tint_mesh::matches,
+        architectures: &[Architecture::Rdna3],
         lds_dwords: 0,
         uses_raw_desc: true,
     }
@@ -593,6 +649,14 @@ shaders! {
         stage: Mesh,
         matches: prop_foliage_deferred_mesh_gfx103::matches,
         architectures: &[Architecture::Rdna2],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+    }
+
+    prop_foliage_deferred_mesh_gfx11("prop_foliage_deferred.mesh", ["-DPENGVIN_GFX11"]) {
+        stage: Mesh,
+        matches: prop_foliage_deferred_mesh_gfx103::matches,
+        architectures: &[Architecture::Rdna3],
         lds_dwords: 0,
         uses_raw_desc: true,
     }

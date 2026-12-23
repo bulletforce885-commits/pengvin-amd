@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod budget;
 pub(super) mod catalog;
 pub(super) mod family;
+pub(super) mod held;
 mod receipts;
 pub(super) mod translation;
 
@@ -335,7 +336,7 @@ impl ObjectStore {
     fn read_content(&self, dir: &Path, spirv_key: &[u8; 32]) -> Option<Vec<u8>> {
         let path = Self::entry_path_in(dir, spirv_key);
         let start = pengvin_probe::ON.then(std::time::Instant::now);
-        let mut raw = match std::fs::read(&path) {
+        let mut raw = match held::read(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
             Err(err) => {
@@ -466,7 +467,7 @@ impl ObjectStore {
         }
         let path = self.entry_path(key);
         let start = pengvin_probe::ON.then(std::time::Instant::now);
-        let mut raw = match std::fs::read(&path) {
+        let mut raw = match held::read(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
@@ -939,8 +940,18 @@ mod read_ahead {
             super::report_cache_opened(&of, || listed.len());
             let started = std::time::Instant::now();
             let keys: Vec<_> = listed.iter().map(|k| stages.resolve(k)).collect();
-            let (read, bytes) = read(&of, &keys, CAP_BYTES);
-            tracing::info!(listed = listed.len(), read, mb = bytes >> 20, ms = started.elapsed().as_millis() as u64, "shader objects: read ahead");
+            let limit = super::held::limit();
+            let mut kept = std::collections::HashMap::new();
+            let (read, bytes) = read(&of, &keys, CAP_BYTES, |path, raw, total| {
+                if total <= limit {
+                    kept.insert(path, raw.into());
+                }
+            });
+            let held = kept.len();
+            if held != 0 {
+                super::held::keep(kept);
+            }
+            tracing::info!(listed = listed.len(), read, held, mb = bytes >> 20, ms = started.elapsed().as_millis() as u64, "shader objects: read ahead");
         };
         if let Err(why) = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-objects-ahead", 0, run) {
             tracing::warn!(%why, "shader objects: no thread to read ahead with");
@@ -966,7 +977,13 @@ mod read_ahead {
     }
 
     /// Reads the objects of `keys`, the last used first, until `cap` bytes; returns how many there were, and their bytes.
-    pub(super) fn read(root: &Path, keys: &[[u8; 32]], cap: u64) -> (u64, u64) {
+    /// `each` is given every object's path and bytes, and the bytes read so far with it.
+    pub(super) fn read(
+        root: &Path,
+        keys: &[[u8; 32]],
+        cap: u64,
+        mut each: impl FnMut(std::path::PathBuf, &[u8], u64),
+    ) -> (u64, u64) {
         let (mut read, mut bytes) = (0u64, 0u64);
         let mut buf = Vec::new();
         for key in keys.iter().rev() {
@@ -975,9 +992,10 @@ mod read_ahead {
             }
             buf.clear();
             let path = super::ObjectStore::entry_path_in(root, key);
-            if let Ok(len) = std::fs::File::open(path).and_then(|mut file| file.read_to_end(&mut buf)) {
+            if let Ok(len) = std::fs::File::open(&path).and_then(|mut file| file.read_to_end(&mut buf)) {
                 read += 1;
                 bytes += len as u64;
+                each(path, &buf, bytes);
             }
         }
         (read, bytes)
@@ -1091,8 +1109,8 @@ mod tests {
         store.save(&new, &[2; 10]).unwrap();
         let [old, gone, new] = [old, gone, new].map(|key| store.content(&key));
         let one = (HEADER_LEN + 10) as u64;
-        assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1), (1, one), "the cap is met by the newest");
-        assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1 << 20), (2, one + (HEADER_LEN + 1000) as u64));
+        assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1, |_, _, _| {}), (1, one), "the cap is met by the newest");
+        assert_eq!(read_ahead::read(store.root(), &[old, gone, new], 1 << 20, |_, _, _| {}), (2, one + (HEADER_LEN + 1000) as u64));
     }
 
     #[test]

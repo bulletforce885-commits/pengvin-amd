@@ -1,5 +1,5 @@
 use super::Voice;
-use kodecs_opus::{Decoder, Error};
+use super::opus_c::{DecodeError, OpusDecoder};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -86,7 +86,7 @@ impl Clips {
         voice: &mut Voice,
         data: &[u8],
         out: &mut [f32],
-    ) -> Result<usize, Error> {
+    ) -> Result<usize, DecodeError> {
         let history = &mut voice.history;
         let frames = out.len() / voice.channels;
         let eligible = frames <= MAX_FRAMES && data.len() <= 1276;
@@ -132,7 +132,7 @@ impl Clips {
 }
 
 #[inline(never)]
-fn restore(decoder: &mut Decoder, packets: &[Packet]) -> Result<(), Error> {
+fn restore(decoder: &mut OpusDecoder, packets: &[Packet]) -> Result<(), DecodeError> {
     let mut scratch = [0.; MAX_FRAMES * 2];
     for packet in packets {
         decoder.decode_float(&packet.data, &mut scratch[..packet.pcm.len()])?;

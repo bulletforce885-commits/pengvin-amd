@@ -6,6 +6,7 @@ pub mod crash;
 pub mod drm;
 pub mod fault;
 pub mod futex;
+pub mod huge_pages;
 pub mod input;
 pub mod mem;
 pub mod net;

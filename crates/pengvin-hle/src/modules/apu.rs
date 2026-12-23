@@ -8,9 +8,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
-use kodecs_opus::{Decoder, Error, Mapping};
-
+mod opus_c;
 mod short;
+use opus_c::{DecodeError, OpusDecoder};
 use short::{Clips, History};
 
 use super::audio::wasapi::{E_FAIL, E_OUTOFMEMORY};
@@ -338,14 +338,14 @@ impl Shared {
 
 struct Voice {
     channels: usize,
-    decoder: Decoder,
+    decoder: OpusDecoder,
     history: History,
 }
 
 const DECODER_POOL_MAX: usize = 32;
 
 impl Voice {
-    fn acquire(channels: u32, pool: &mut [Vec<Decoder>; 2]) -> Result<Self, Error> {
+    fn acquire(channels: u32, pool: &mut [Vec<OpusDecoder>; 2]) -> Result<Self, DecodeError> {
         let ch = channels as usize;
         let decoder = if let Some(bucket) = pool.get_mut(ch.wrapping_sub(1))
             && let Some(mut existing) = bucket.pop()
@@ -353,8 +353,8 @@ impl Voice {
         {
             existing
         } else {
-            let layout = Mapping::family0(u8::try_from(channels).map_err(|_| Error::BadArg)?)?;
-            Decoder::new(48_000, &layout)?
+            let ch_u8 = u8::try_from(channels).map_err(|_| DecodeError::BadArg)?;
+            OpusDecoder::new(ch_u8)?
         };
         Ok(Self {
             channels: ch,
@@ -363,7 +363,7 @@ impl Voice {
         })
     }
 
-    fn release(self, pool: &mut [Vec<Decoder>; 2]) {
+    fn release(self, pool: &mut [Vec<OpusDecoder>; 2]) {
         if let Some(bucket) = pool.get_mut(self.channels.wrapping_sub(1))
             && bucket.len() < DECODER_POOL_MAX
         {
@@ -376,7 +376,7 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
     pengvin_linux::thread::prefer_latency();
     let mut clips = Clips::new();
     let mut voices: Vec<Option<Voice>> = (0..streams).map(|_| None).collect();
-    let mut free_decoders: [Vec<Decoder>; 2] = [Vec::new(), Vec::new()];
+    let mut free_decoders: [Vec<OpusDecoder>; 2] = [Vec::new(), Vec::new()];
     let mut pcm_scratch = Vec::new();
     for Job { seq, id, work } in jobs {
         let voice = &mut voices[id.stream as usize / DECODERS];
@@ -389,7 +389,7 @@ fn decode_streams(shared: &Shared, streams: usize, jobs: mpsc::Receiver<Job>) {
             Work::Activate(_) if voice.is_some() => result.error = ALREADY_ACTIVE,
             Work::Activate(channels) => match Voice::acquire(channels, &mut free_decoders) {
                 Ok(v) => *voice = Some(v),
-                Err(Error::AllocFail) => result.error = E_OUTOFMEMORY,
+                Err(DecodeError::AllocFail) => result.error = E_OUTOFMEMORY,
                 Err(_) => result.error = E_INVALIDARG,
             },
             Work::Deactivate => {
@@ -1182,5 +1182,77 @@ mod tests {
                 .any(|&f| f != [0.25, -0.5])
         );
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn libopus_c_matches_kodecs_opus_on_mono_stereo_empty_bad_and_reset() {
+        for channels in [1u8, 2u8] {
+            let Some(c_res) = OpusDecoder::new_c(channels) else {
+                // System libopus.so.0 not installed in this environment.
+                return;
+            };
+            let mut dec_c = c_res.expect("libopus create failed");
+            let mut dec_r = OpusDecoder::new_rust(channels).expect("kodecs-opus create failed");
+            let ch = usize::from(channels);
+            let samples = 960 * ch;
+
+            // 1. Valid packets (3 frames of a440).
+            let pkt = encode(ch, a440);
+            let mut out_r = vec![0.0f32; samples];
+            let mut out_c = vec![0.0f32; samples];
+            for step in 0..3 {
+                let nr = dec_r.decode_float(&pkt, &mut out_r).expect("rust decode");
+                let nc = dec_c.decode_float(&pkt, &mut out_c).expect("c decode");
+                assert_eq!(nr, nc, "frame count mismatch ch={channels} step={step}");
+                let max_diff = out_r
+                    .iter()
+                    .zip(&out_c)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-3,
+                    "sample diff too large ({max_diff}) ch={channels} step={step}"
+                );
+            }
+
+            // 2. Empty / lost packet (PLC).
+            let nr_plc = dec_r.decode_float(&[], &mut out_r);
+            let nc_plc = dec_c.decode_float(&[], &mut out_c);
+            assert_eq!(
+                nr_plc.is_ok(),
+                nc_plc.is_ok(),
+                "PLC status mismatch ch={channels}: rust={nr_plc:?} c={nc_plc:?}"
+            );
+            if let (Ok(nr), Ok(nc)) = (nr_plc, nc_plc) {
+                assert_eq!(nr, nc, "PLC frame count mismatch ch={channels}");
+                assert!(out_c.iter().all(|v| v.is_finite()));
+            }
+
+            // 3. Corrupted / invalid packet.
+            let bad = [0xffu8, 0xff];
+            assert!(dec_r.decode_float(&bad, &mut out_r).is_err());
+            assert!(dec_c.decode_float(&bad, &mut out_c).is_err());
+
+            // 4. Reset stream state and re-decode the same packet.
+            dec_r.reset().expect("rust reset");
+            dec_c.reset().expect("c reset");
+            let nr_after = dec_r.decode_float(&pkt, &mut out_r).expect("rust after reset");
+            let nc_after = dec_c.decode_float(&pkt, &mut out_c).expect("c after reset");
+            assert_eq!(nr_after, nc_after, "post-reset frame count mismatch ch={channels}");
+            let max_diff = out_r
+                .iter()
+                .zip(&out_c)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-3,
+                "post-reset sample diff too large ({max_diff}) ch={channels}"
+            );
+        }
+        // Invalid channel count must fail with BadArg on both.
+        assert_eq!(OpusDecoder::new_rust(0).err(), Some(DecodeError::BadArg));
+        if let Some(res) = OpusDecoder::new_c(0) {
+            assert_eq!(res.err(), Some(DecodeError::BadArg));
+        }
     }
 }

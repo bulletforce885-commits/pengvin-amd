@@ -45,10 +45,17 @@ layout(location = 5) out f16vec4 attr3Hi[];
 #define Span uvec4
 const uint sceneTable = 8u, modelTable = 9u, uniformTable = 10u, streamsLow = 11u, streamsHigh = 12u,
            drawMode = 13u, resHeapSlot = 15u, sampHeapSlot = 16u;
+#ifdef PENGVIN_GFX11
+const uint raw32 = 0x30016facu, unorm8x4 = 0x3002afacu, snorm16x2 = 0x30018facu;
+const uint raw = 9u, scalar = 0x80009u, typed = 0x100009u;
+const uint sample1DLod = 0x10u, sample2DLod = 0x11u, sample3DLod = 0x12u, gather2DLod = 0x10041u;
+const uvec4 gatherSamp = uvec4(0x92u, 0x00c00000u, 0x04000000u, 0u);
+#else
 const uint raw32 = 0x31016facu, unorm8x4 = 0x31038facu, snorm16x2 = 0x31018facu;
 const uint raw = 9u, scalar = 0x80009u, typed = 0x100009u;
 const uint sample1DLod = 0x10u, sample2DLod = 0x11u, sample3DLod = 0x12u, gather2DLod = 0x10041u;
 const uvec4 gatherSamp = uvec4(0x92u, 0x00c00000u, 0x14000000u, 0u);
+#endif
 
 struct TSharpPair { uvec4 lo; uvec4 hi; };
 

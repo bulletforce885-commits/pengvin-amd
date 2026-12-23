@@ -1,5 +1,5 @@
 
-use std::collections::HashMap;
+use crate::fast_hash::FastMap;
 use pengvin_probe::Mutex;
 
 use super::VkError;
@@ -115,7 +115,7 @@ pub struct DescriptorExtractor {
     sampled_size: usize,
     storage_size: usize,
     sampler_size: usize,
-    samplers: Mutex<HashMap<SamplerDesc, (VkSampler, [u32; 4])>>,
+    samplers: Mutex<FastMap<SamplerDesc, (VkSampler, [u32; 4])>>,
 }
 
 // SAFETY: Sampler cache is protected by Mutex; vkGetDescriptorEXT and vkCreateSampler are
@@ -139,7 +139,7 @@ impl DescriptorExtractor {
             sampled_size: props.sampled_image_descriptor_size,
             storage_size: props.storage_image_descriptor_size,
             sampler_size: props.sampler_descriptor_size,
-            samplers: Mutex::new(HashMap::new()),
+            samplers: Mutex::new(FastMap::default()),
         }
     }
 

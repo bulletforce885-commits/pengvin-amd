@@ -225,18 +225,23 @@ pub extern "win64" fn title_stored(at: u64, value: u64, init: bool) {
     d3d12x::queue::title_stored(at, value, init);
 }
 
+pub fn plain_descriptors_by_sign() -> bool {
+    d3d12x::slot_map::plain_by_sign()
+}
+
 pub fn begin_table_drain() -> u64 {
     d3d12x::slot_map::begin_table_drain()
 }
 
 pub fn table_copies_compact(
     copies: &[(u64, [u32; 8])],
+    plain: &[u64],
     lost: u64,
     next: u64,
     prev_epoch: u64,
     stragglers: &[u64],
 ) {
-    d3d12x::slot_map::table_copied_compact(copies, lost, next, prev_epoch, stragglers);
+    d3d12x::slot_map::table_copied_compact(copies, plain, lost, next, prev_epoch, stragglers);
 }
 
 pub fn frames_begun() -> u64 {

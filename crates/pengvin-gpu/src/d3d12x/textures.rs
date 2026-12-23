@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use crate::fast_hash::{FastMap, FastSet};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use pengvin_probe::Mutex;
@@ -348,8 +349,8 @@ pub(crate) struct TrackedTexture {
     shared_shadow: bool,
     packed4: Option<Packed4>,
     read_depth: Option<Box<ReadDepth>>,
-    views: HashMap<ImageViewKey, View>,
-    unmade_aliases: HashSet<ImageViewKey>,
+    views: FastMap<ImageViewKey, View>,
+    unmade_aliases: FastSet<ImageViewKey>,
     levels: Box<[Level]>,
     defer_floor: std::sync::atomic::AtomicU32,
     direct: std::sync::atomic::AtomicBool,
@@ -417,8 +418,8 @@ impl TrackedTexture {
             shared_shadow: false,
             packed4: None,
             read_depth: None,
-            views: HashMap::new(),
-            unmade_aliases: HashSet::new(),
+            views: FastMap::default(),
+            unmade_aliases: FastSet::default(),
             levels: (0..shape.mips as usize * shape.layers() as usize)
                 .map(|_| Level(AtomicU8::new(Level::MARKED)))
                 .collect(),
@@ -1063,7 +1064,7 @@ struct Store {
     entries: crate::d3d12x::slot_map::FastMap<u64, TrackedTexture>,
     at: BTreeMap<u64, Vec<u64>>,
     buckets: crate::d3d12x::slot_map::FastMap<u64, Vec<u64>>,
-    gone_dead: HashMap<(u64, Shape), (u64, u8)>,
+    gone_dead: FastMap<(u64, Shape), (u64, u8)>,
     unmapped_whole: std::collections::VecDeque<(std::time::Instant, u64, u64)>,
 }
 
@@ -1804,7 +1805,7 @@ fn note_alias_parted(va: u64, entry_desc: &ResourceDesc, want_desc: &ResourceDes
     );
     /// The two descriptions' dimension, format, flags and sample count.
     type AliasShape = (u32, u32, u32, u32, u32, u32, u32, u32);
-    static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<AliasShape>>> =
+    static SEEN: std::sync::LazyLock<Mutex<FastSet<AliasShape>>> =
         std::sync::LazyLock::new(Mutex::default);
     let newly_seen = {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1957,7 +1958,7 @@ pub(super) fn read_depth(va: u64, image: VkImage) -> Option<(NativeImageHandle, 
 }
 
 struct Packed4 {
-    views: HashMap<ImageViewKey, View>,
+    views: FastMap<ImageViewKey, View>,
     handle: NativeImageHandle,
     image: Arc<NativeImage>,
     scratch: crate::vk::VkBufferAlloc,
@@ -2057,7 +2058,7 @@ pub(crate) fn packed4_target(va: u64, image: VkImage, key: ImageViewKey) -> Opti
         let (handle, image) = allocate_native_image(&proxy_desc, None, false, false)?;
         Some((
             Packed4 {
-                views: HashMap::new(),
+                views: FastMap::default(),
                 handle,
                 image,
                 scratch,
@@ -3129,11 +3130,11 @@ pub(crate) fn view_mapping(format_info: &crate::vk::image::FormatInfo, key: &Ima
 struct Zero {
     native: NativeImageHandle,
     image: Arc<NativeImage>,
-    views: HashMap<ImageViewKey, View>,
+    views: FastMap<ImageViewKey, View>,
 }
 
 /// By format, dimension and whether it is depth.
-type Zeros = HashMap<(u32, u32, bool), Option<Zero>>;
+type Zeros = FastMap<(u32, u32, bool), Option<Zero>>;
 
 static ZEROS: std::sync::LazyLock<Mutex<Zeros>> = std::sync::LazyLock::new(Mutex::default);
 
@@ -3152,7 +3153,7 @@ fn make_zero(desc: &ResourceDesc, depth: bool) -> Option<Zero> {
     let (image, _) = backend::get()?.create_native_image(&tiny, None, false)?;
     let (native, image) = finish_native_image(&tiny, image, false);
     sync::zero_image(image.clone());
-    Some(Zero { native, image, views: HashMap::new() })
+    Some(Zero { native, image, views: FastMap::default() })
 }
 
 pub(crate) fn zero_view(desc: &ResourceDesc, key: ImageViewKey) -> Option<VkImageView> {
@@ -4292,7 +4293,7 @@ struct IdleImage {
 #[derive(Default)]
 pub(super) struct Residency {
     pub(super) pools: pengvin_vk::residency::ImageBudget,
-    zero: HashMap<u64, IdleImage>,
+    zero: FastMap<u64, IdleImage>,
     refused: u64,
 }
 
@@ -4496,7 +4497,7 @@ pub(crate) fn drawn(images: &[u64]) {
     if images.is_empty() {
         return;
     }
-    let starts: std::collections::HashSet<u64> = images.iter().copied().collect();
+    let starts: FastSet<u64> = images.iter().copied().collect();
     let store = read_store();
     for (&id, e) in &store.entries {
         if e.covered.load(std::sync::atomic::Ordering::Relaxed)

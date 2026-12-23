@@ -56,6 +56,47 @@ thread_local! {
     static BEFORE_APPLY_LOCK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 static ASYMMETRIC: LazyLock<bool> = LazyLock::new(pengvin_linux::sys::process_barrier);
+/// `PENGVIN_RESOLVE_CACHE_4K=1` (off by default): doubles `ResolveCache` from 2048 to 4096 sets.
+static RESOLVE_CACHE_4K: LazyLock<bool> = LazyLock::new(|| {
+    let on = std::env::var_os("PENGVIN_RESOLVE_CACHE_4K").is_some_and(|v| v == "1");
+    if on {
+        tracing::info!("slot map: 4096-set resolve cache enabled (PENGVIN_RESOLVE_CACHE_4K=1)");
+    }
+    on
+});
+/// `PENGVIN_SLOTMAP_PREFETCH=1` (off by default): prefetches upcoming `SlotRow` entries 2
+/// iterations ahead inside the locked `apply_copies` loop (using the already-resolved `IndexBlock`,
+/// zero extra `BlockIndex` walks) to hide L2/L3 latency.
+static SLOTMAP_PREFETCH: LazyLock<bool> = LazyLock::new(|| {
+    let on = std::env::var_os("PENGVIN_SLOTMAP_PREFETCH").is_some_and(|v| v == "1");
+    if on {
+        tracing::info!(
+            "slot map: SlotRow prefetch enabled in apply_copies (PENGVIN_SLOTMAP_PREFETCH=1)"
+        );
+    }
+    on
+});
+
+#[inline(always)]
+fn prefetch_t0<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `PREFETCHT0` is a non-faulting cache hint.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+/// `PENGVIN_REREAD_SPARSE=1` (off by default): a reread loads only the slots asked for, not the gaps
+/// between them; the title's tables are write-combined memory, which is slow to read.
+static SPARSE: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("PENGVIN_REREAD_SPARSE").is_ok_and(|v| v == "1"));
+/// `PENGVIN_STALL_WATCH=<ms>` (off by default): a drain whose reread takes this long is reported.
+static WATCH: LazyLock<Option<Duration>> = LazyLock::new(|| {
+    let ms = std::env::var("PENGVIN_STALL_WATCH").ok()?.parse().ok()?;
+    (ms != 0).then(|| Duration::from_millis(ms))
+});
 static FAST_WRITER_IDS: LazyLock<Mutex<FastWriterIds>> =
     LazyLock::new(|| Mutex::new(FastWriterIds::new()));
 static TABLE_DRAIN: OnceLock<(fn(), fn() -> u64)> = OnceLock::new();
@@ -354,6 +395,35 @@ pub(crate) fn heaps_hold_indexed_handles() {
 
 pub(crate) fn heaps_hold_indexed() -> bool {
     INDEXED.load(Ordering::Relaxed)
+}
+
+/// `PENGVIN_VIEW_GENS=1` (off by default): tracks `release_slots` generations per view shard in
+/// `ResolveCache` so publishing or forgetting a texture in one shard does not invalidate cached
+/// resolutions in unrelated shards.
+static VIEW_GENS_ON: LazyLock<bool> = LazyLock::new(|| {
+    let on = std::env::var_os("PENGVIN_VIEW_GENS").is_some_and(|v| v == "1");
+    if on {
+        tracing::info!("slot map: per-shard view generation invalidation enabled (PENGVIN_VIEW_GENS=1)");
+    }
+    on
+});
+
+static TABLE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// (copies of images, copies of the rest, copies via `plain` fast-path, ns in drains) since the last call.
+pub(super) fn take_table_stats() -> [u64; 4] {
+    TABLE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+static RESOLVE_CACHE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// (hits, generation misses, conflict/cold misses) since the last call under `PENGVIN_QUEUE_STATS=1`.
+pub(super) fn take_resolve_cache_stats() -> [u64; 3] {
+    RESOLVE_CACHE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+pub(crate) fn plain_by_sign() -> bool {
+    crate::d3d12x::backend::initialized().is_some() && !heaps_hold_indexed()
 }
 
 /// Maps a 32-byte slot address to one of `SHARDS` buckets: all 64 slots in an aligned 2 KiB block share a shard, so contiguous descriptor writes lock one shard per block.
@@ -1300,31 +1370,75 @@ struct Cached {
     slot: Option<Slot>,
 }
 
+const _: () = assert!(std::mem::size_of::<Cached>() == 64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookupKind {
+    Hit,
+    GenMiss,
+    ConflictMiss,
+}
+
+#[inline]
+fn classify_set_lookup(
+    set: &[Option<Cached>; 2],
+    words: &Tsharp,
+    expected_epoch: impl Fn(&Option<Slot>) -> u64,
+) -> (LookupKind, Option<Cached>) {
+    let mut saw_stale = false;
+    for entry in set.iter().flatten() {
+        if entry.words == *words {
+            if entry.epoch == expected_epoch(&entry.slot) {
+                return (LookupKind::Hit, Some(*entry));
+            }
+            saw_stale = true;
+        }
+    }
+    if saw_stale {
+        (LookupKind::GenMiss, None)
+    } else {
+        (LookupKind::ConflictMiss, None)
+    }
+}
+
 struct ResolveCache {
+    per_shard: bool,
     gens: (u64, u64),
+    shard_gens: crate::d3d12x::release_slots::ViewGens,
     last: Option<Cached>,
     way: usize,
     sets: Box<[[Option<Cached>; 2]]>,
 }
 
-impl Default for ResolveCache {
-    fn default() -> Self {
+impl ResolveCache {
+    fn with_sets(len: usize, per_shard: bool) -> Self {
+        debug_assert!(len.is_power_of_two());
         Self {
+            per_shard,
             gens: (0, 0),
+            shard_gens: crate::d3d12x::release_slots::ViewGens::NONE,
             last: None,
             way: 0,
-            sets: vec![[None; 2]; CACHE_SETS].into_boxed_slice(),
+            sets: vec![[None; 2]; len].into_boxed_slice(),
         }
     }
 }
 
-fn cache_index(w: &Tsharp) -> usize {
+impl Default for ResolveCache {
+    fn default() -> Self {
+        let len = if *RESOLVE_CACHE_4K { 4096 } else { CACHE_SETS };
+        Self::with_sets(len, *VIEW_GENS_ON)
+    }
+}
+
+fn cache_index(w: &Tsharp, sets_len: usize) -> usize {
     let word = |i: usize| u64::from(w[i]) | (u64::from(w[i + 1]) << 32);
     let x = word(0)
         ^ word(2).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ word(4).wrapping_mul(0xbf58_476d_1ce4_e5b9)
         ^ word(6).wrapping_mul(0x94d0_49bb_1331_11eb);
-    ((x.wrapping_mul(0x517c_c1b7_2722_0a95) >> 53) as usize) & (CACHE_SETS - 1)
+    let shift = 64 - sets_len.trailing_zeros();
+    ((x.wrapping_mul(0x517c_c1b7_2722_0a95) >> shift) as usize) & (sets_len - 1)
 }
 
 impl ResolveCache {
@@ -1340,6 +1454,11 @@ impl ResolveCache {
     }
 
     fn sync(&mut self) {
+        if self.per_shard {
+            self.shard_gens.read();
+            self.last = None;
+            return;
+        }
         let gens = crate::d3d12x::release_slots::view_gens();
         if gens != self.gens {
             self.gens = gens;
@@ -1352,24 +1471,37 @@ impl ResolveCache {
         if !crate::d3d12x::descriptors::held_by(words, indexed).is_image() {
             return None;
         }
+        let stats = super::queue::stats_enabled();
         if let Some(last) = &self.last
             && last.words == *words
         {
+            if stats {
+                RESOLVE_CACHE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            }
             return last.slot;
         }
-        let set = &mut self.sets[cache_index(words)];
-        let epoch = |slot: &Option<Slot>| {
-            if slot.is_some() {
-                self.gens.0
-            } else {
-                self.gens.1
-            }
+        let (known, any) = if self.per_shard {
+            use crate::d3d12x::release_slots::{half, view_hash, view_shard_of};
+            let shard = view_shard_of(view_hash(&half(words)));
+            (self.shard_gens.known[shard], self.shard_gens.any[shard])
+        } else {
+            self.gens
         };
-        for entry in set.iter().flatten() {
-            if entry.epoch == epoch(&entry.slot) && entry.words == *words {
-                self.last = Some(*entry);
-                return entry.slot;
-            }
+        let idx = cache_index(words, self.sets.len());
+        let set = &mut self.sets[idx];
+        let epoch = |slot: &Option<Slot>| if slot.is_some() { known } else { any };
+        let (kind, hit) = classify_set_lookup(set, words, epoch);
+        if stats {
+            let bucket = match kind {
+                LookupKind::Hit => 0,
+                LookupKind::GenMiss => 1,
+                LookupKind::ConflictMiss => 2,
+            };
+            RESOLVE_CACHE_STATS[bucket].fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(entry) = hit {
+            self.last = Some(entry);
+            return entry.slot;
         }
         let slot = crate::d3d12x::release_slots::view_of(words)
             .map(|(va, first, image)| Slot::new(va, image, first));
@@ -1433,6 +1565,12 @@ impl BlockWrites {
     }
 
     #[inline]
+    fn plain(&mut self, bits: u64) {
+        self.retry |= self.images & bits;
+        self.seen |= bits;
+    }
+
+    #[inline]
     fn record(&mut self, at: u64, slot: Option<Slot>, pool: &mut SlotPool) {
         let bit = slot_bit(at);
         let idx = slot_index(at);
@@ -1463,9 +1601,21 @@ impl BlockWrites {
     }
 }
 
+/// Where the slots `ats` lie from the first of them; none, to read the whole span, unless [`SPARSE`]
+/// and under half of it is asked for: a load brings a line of two slots, so past that every line may
+/// be loaded anyway.
+fn offsets_of(ats: &[u64], out: &mut Vec<u32>) {
+    out.clear();
+    let [first, .., last] = ats else { return };
+    if *SPARSE && (ats.len() as u64) * 2 * SLOT < last - first + SLOT {
+        out.extend(ats.iter().map(|&at| (at - first) as u32));
+    }
+}
+
 #[derive(Default)]
 struct Reader {
     buf: SmallVec<[u8; 64]>,
+    offsets: Vec<u32>,
     blocks: SmallVec<[(usize, usize, usize, u64); 4]>,
     slots: SmallVec<[Option<Slot>; 2]>,
     counts: Counts,
@@ -2325,6 +2475,7 @@ impl SlotMap {
     ) -> Option<u64> {
         let Reader {
             buf,
+            offsets,
             blocks,
             slots,
             counts,
@@ -2353,7 +2504,8 @@ impl SlotMap {
             if buf.len() < bytes {
                 buf.resize(bytes, 0);
             }
-            let read = crate::d3d12x::crumbs::peek(base, &mut buf[..bytes]);
+            offsets_of(run, offsets);
+            let read = crate::d3d12x::crumbs::peek_slots(base, offsets, &mut buf[..bytes]);
             slots.clear();
             if read {
                 if let Some(cache) = &mut cache {
@@ -2386,7 +2538,8 @@ impl SlotMap {
                     check_gen = self.view_gen(s);
                     let mut local = [0u8; 2048 + SLOT as usize];
                     let bytes = &mut local[..(end - first) as usize];
-                    if crate::d3d12x::crumbs::peek(first, bytes) {
+                    offsets_of(ats, offsets);
+                    if crate::d3d12x::crumbs::peek_slots(first, offsets, bytes) {
                         for (k, &at) in ats.iter().enumerate() {
                             let off = (at - first) as usize;
                             slots[from + k] = resolve(&words_of(&bytes[off..off + SLOT as usize]));
@@ -2486,6 +2639,7 @@ impl SlotMap {
     fn table_copied_impl(
         &self,
         copies: &[(u64, Tsharp)],
+        plain: &[u64],
         lost: u64,
         next: u64,
         prev_epoch: u64,
@@ -2497,18 +2651,29 @@ impl SlotMap {
             self.owed.whole();
             wake();
         }
-        let reread = if copies.is_empty() && stragglers.is_empty() {
+        let counted = super::queue::stats_enabled().then(std::time::Instant::now);
+        let reread = if copies.is_empty() && plain.is_empty() && stragglers.is_empty() {
             0
         } else {
             DRAIN_SCRATCH.with(|scratch| {
-                self.drain(copies, prev_epoch, stragglers, &mut scratch.borrow_mut())
+                self.drain(copies, plain, prev_epoch, stragglers, &mut scratch.borrow_mut())
             })
         };
         self.drained.store(next, Ordering::Release);
+        if let Some(ns) = counted.map(|at| at.elapsed().as_nanos() as u64) {
+            let images = copies.iter().filter(|(_, words)| words[3] >> 31 != 0).count();
+            let rest = copies.len() - images + plain.len();
+            for (n, more) in TABLE_STATS
+                .iter()
+                .zip([images as u64, rest as u64, plain.len() as u64, ns])
+            {
+                n.fetch_add(more, Ordering::Relaxed);
+            }
+        }
         if let Some(started) = started {
             let t = &self.tallies;
             t.table_copies
-                .fetch_add(copies.len() as u64, Ordering::Relaxed);
+                .fetch_add((copies.len() + plain.len()) as u64, Ordering::Relaxed);
             t.table_reread.fetch_add(reread as u64, Ordering::Relaxed);
             t.drains.fetch_add(1, Ordering::Relaxed);
             t.drain_ns
@@ -2520,6 +2685,7 @@ impl SlotMap {
     fn drain(
         &self,
         copies: &[(u64, Tsharp)],
+        plain: &[u64],
         prev_epoch: u64,
         stragglers: &[u64],
         scratch: &mut DrainScratch,
@@ -2530,10 +2696,11 @@ impl SlotMap {
                 copies
                     .iter()
                     .map(|copy| copy.0)
+                    .chain(plain.iter().copied())
                     .chain(stragglers.iter().copied()),
             );
         } else {
-            self.apply_copies(copies, prev_epoch, stragglers, scratch);
+            self.apply_copies(copies, plain, prev_epoch, stragglers, scratch);
         }
         let DrainScratch {
             again,
@@ -2543,7 +2710,21 @@ impl SlotMap {
         } = scratch;
         again.sort_unstable();
         again.dedup();
+        let watched = WATCH.map(|least| (least, Instant::now()));
         self.reread(again.as_slice(), Why::Drain, reader, Some(cache));
+        if let Some((least, started)) = watched
+            && started.elapsed() >= least
+        {
+            tracing::info!(
+                us = started.elapsed().as_micros() as u64,
+                slots = again.len(),
+                span = again.last().zip(again.first()).map_or(0, |(last, first)| last - first + SLOT),
+                copies = copies.len() + plain.len(),
+                stragglers = stragglers.len(),
+                everything = prev_epoch == 0,
+                "slot map: a slow reread held the drain"
+            );
+        }
         self.tally(&mut reader.counts.decs, false);
         scratch.changes.decs.flush(self, false);
         again.len()
@@ -2552,6 +2733,7 @@ impl SlotMap {
     fn apply_copies(
         &self,
         copies: &[(u64, Tsharp)],
+        plain: &[u64],
         prev_epoch: u64,
         stragglers: &[u64],
         scratch: &mut DrainScratch,
@@ -2583,6 +2765,23 @@ impl SlotMap {
                     again.push(*at);
                 }
             }
+        }
+        for run in plain.chunk_by(|a, b| slot_block(*a) == slot_block(*b)) {
+            let (mut mask, mut off) = (0, 0);
+            for &at in run {
+                mask |= slot_bit(at);
+                off |= at & (SLOT - 1);
+            }
+            if off != 0 || slot_block(run[0]) >= INDEX_BLOCKS {
+                again.extend_from_slice(run);
+                continue;
+            }
+            let blk = slot_block(run[0]);
+            let s = self.slot_shard(run[0]);
+            let index = *block_index
+                .entry(blk)
+                .or_insert_with(|| blocks.push(s, BlockWrites::new(blk)));
+            blocks.shards[s][index].plain(mask);
         }
         for &dst in stragglers {
             match block_index.get(&slot_block(dst)) {
@@ -2620,7 +2819,15 @@ impl SlotMap {
                 let mut shard = self.lock_slot(s);
                 let mut changed = false;
                 let shard_known = shard.unknown.is_empty();
-                for &(idx, block) in run {
+                let prefetch = *SLOTMAP_PREFETCH;
+                for (pos, &(idx, block)) in run.iter().enumerate() {
+                    if prefetch
+                        && let Some(&(_, Some(next_blk))) = run.get(pos + 2)
+                        && let Some(&next_row) = next_blk.row.get()
+                        && let Some(row_ref) = shard.rows.get(next_row)
+                    {
+                        prefetch_t0(&raw const **row_ref);
+                    }
                     let writes = &list[idx];
                     let block = block.or_else(|| self.blocks.block(writes.blk));
                     let base = writes.blk << 11;
@@ -2762,6 +2969,9 @@ impl SlotMap {
         let sure = self.sure();
         let kib = ranges.iter().map(|r| r.1 - r.0).sum::<u64>() >> 10;
         tracing::debug!(us, fixed, sure, kib, "slot map: heap reconciliation");
+        if WATCH.is_some_and(|least| started.elapsed() >= least) {
+            tracing::info!(us, fixed, sure, kib, "slot map: a slow reconciliation");
+        }
         sure
     }
 
@@ -3440,6 +3650,7 @@ pub(crate) fn heap_gone(kind: u32, start: u64) {
 
 pub(crate) fn table_copied_compact(
     copies: &[(u64, Tsharp)],
+    plain: &[u64],
     lost: u64,
     next: u64,
     prev_epoch: u64,
@@ -3451,10 +3662,14 @@ pub(crate) fn table_copied_compact(
             bindless_split::mark_all_dirty();
         }
         bindless_split::mark_dirty_slots(
-            copies.iter().map(|r| r.0).chain(stragglers.iter().copied()),
+            copies
+                .iter()
+                .map(|r| r.0)
+                .chain(plain.iter().copied())
+                .chain(stragglers.iter().copied()),
         );
     }
-    map().table_copied_impl(copies, lost, next, prev_epoch, stragglers);
+    map().table_copied_impl(copies, plain, lost, next, prev_epoch, stragglers);
 }
 
 fn next_rescan_delay(streak: u32, pressured: bool) -> Duration {

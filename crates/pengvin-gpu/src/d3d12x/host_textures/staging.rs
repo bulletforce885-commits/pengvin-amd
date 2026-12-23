@@ -29,13 +29,39 @@ pub(super) trait Backing: Send + Sync {
 const HOST: u32 = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 const LOCAL: u32 = HOST | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
+/// `PENGVIN_STAGING_CARD=1` (off by default): allow the single 16 MiB BAR staging block using
+/// only the card's own free memory, instead of falling back to RAM/GTT when `gtt_deficit() > 0`.
+static STAGING_CARD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    let on = std::env::var_os("PENGVIN_STAGING_CARD").is_some_and(|v| v == "1");
+    if on {
+        tracing::info!(
+            "streamed textures: BAR staging block follows the card's room, not the RAM side's (PENGVIN_STAGING_CARD=1)"
+        );
+    }
+    on
+});
+
+fn card_fits(
+    room: pengvin_vk::residency::HeapBudget,
+    sample: crate::d3d12x::accounts::BudgetSample,
+    size: u64,
+    card_only: bool,
+) -> bool {
+    let avail = if card_only {
+        room.optional_on_card(sample)
+    } else {
+        room.optional(sample)
+    };
+    avail >= size
+}
+
 pub(super) struct VkBacking(pub(super) &'static VkContext);
 
 impl VkBacking {
     fn fits(&self, kind: u32, size: u64) -> bool {
         let heap = self.0.memory_properties.memoryTypes[kind as usize].heapIndex;
         self.0.measured_heap(heap).is_some_and(|room| {
-            room.optional(crate::d3d12x::accounts::cached_budget_sample()) >= size
+            card_fits(room, crate::d3d12x::accounts::cached_budget_sample(), size, *STAGING_CARD)
         })
     }
 }
@@ -465,5 +491,27 @@ mod tests {
         for range in [first, spill, next_spill, quiet] {
             pool.give(range);
         }
+    }
+
+    #[test]
+    fn staging_card_fits_on_16gb_host_with_free_vram() {
+        const MIB: u64 = 1 << 20;
+        let sample = crate::d3d12x::accounts::BudgetSample {
+            vram_total: 8176 * MIB,
+            vram_used: 5271 * MIB,
+            gtt_total: 7924 * MIB,
+            gtt_used: 5898 * MIB,
+            ..crate::d3d12x::accounts::BudgetSample::default()
+        };
+        let heap = pengvin_vk::residency::HeapBudget::new(8176 * MIB, 7616 * MIB, 5271 * MIB, 0);
+        let size = BLOCK + GUARD;
+        assert!(sample.gtt_deficit() > 0);
+        assert!(!card_fits(heap, sample, size, false));
+        assert!(card_fits(heap, sample, size, true));
+        let evicting = crate::d3d12x::accounts::BudgetSample { evicted_vram: 64 * MIB, ..sample };
+        assert!(!card_fits(heap, evicting, size, true));
+        let full = crate::d3d12x::accounts::BudgetSample { vram_used: 7000 * MIB, ..sample };
+        let full_heap = pengvin_vk::residency::HeapBudget::new(8176 * MIB, 7616 * MIB, 7000 * MIB, 0);
+        assert!(!card_fits(full_heap, full, size, true));
     }
 }

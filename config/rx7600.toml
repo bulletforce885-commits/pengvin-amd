@@ -1,0 +1,114 @@
+# The settings used on an RX 7600, Ryzen 5 5500 and 16 GB of RAM. Merge what you want into
+# ~/.config/PengVIn/config.toml and add your own line above the first section: game = "/path/to/your/dump"
+# FSR 4 and FSR frame generation need: pengvin setup
+
+[display]
+perf_hud = "fps"
+fullscreen = true
+window_system = "auto"
+vsync = false
+frame_interval = 16.667
+frame_start = "present_timed"
+frame_latency = 2
+fast_shaders = true
+upscaler = "fsr4"
+upscaler_quality = "ultra_quality"
+fsr4_model = "lite"
+fsr_sharpness = 0.45
+frame_generation = "fsr"
+frame_generation_guard = false
+load_ray_tracing = true
+advanced_graphics = true
+ray_tracing = "custom"
+ray_traced_reflections = true
+ray_traced_shadows = true
+ray_traced_lighting = true
+vignette = false
+depth_of_field = false
+heat_haze = false
+small_objects = "fewer"
+render_scale = 0.6
+texture_detail = "full"
+
+[graphics]
+alpha_transmission = "medium"
+ambient_lighting_quality = "medium"
+bvh_quality = "low"
+damage_models_enabled = true
+decal_quality = "medium"
+decoration_resolution_shift = 1
+deepsurface_quality = "low"
+directional_screen_space_shadow_quality = 0.25
+fur_display_quality = "low"
+global_illumination_quality = "medium"
+grass_lod = 0.8
+hair_gpu_memory_budget = "low"
+hair_quality = "low"
+hair_simulation_quality = "low"
+imposter_quality = "low"
+lighting_quality = "medium"
+local_shadow_quality = "medium"
+lod_scale = 0.75
+manual_mip_bias = -1.0
+max_tex_upgrades_per_frame = 5
+mirror_quality = "low"
+motion_blur = false
+motion_blur_limit = 16.0
+motion_blur_scale = 1.0
+particle_lighting_quality = "low"
+particle_quality = "medium"
+pom_quality = "medium"
+preset = "series_s"
+reflection_quality = "high"
+rt_directional_shadows = "low"
+rt_lod_light_shadows = false
+scattering_volume_quality = "low"
+shadow_alpha_shadow_quality = "medium"
+shadow_alpha_tinted_shadows = true
+shadow_grass_shadows = "medium"
+shadow_long_shadows = false
+shadow_particle_shadows = false
+shadow_soft_shadows = "medium"
+sharpen_enabled = false
+ssro_sample_count = 1
+subsurface_scatter_quality = "low"
+sun_shadow_quality = "medium"
+terrain_quality = "low"
+terrain_shadow_quality = "low"
+tessellation = "low"
+texture_quality = "medium"
+texture_streaming_quality = "low"
+timecycle_quality = "low"
+transfer_queues_enabled = true
+tree_quality = "low"
+tree_tessellation_enabled = false
+vehicle_hd_count = 0
+vehicle_lod_bias = 0.0
+vehicle_max_texture_quality = "high"
+volumetrics_lighting_quality = "low"
+volumetrics_raymarch_quality = "medium"
+volumetrics_raymarch_resolution_unclamped = false
+vrs_enabled = true
+water_lighting_quality = "high"
+water_reflection_res_x = 512
+water_reflection_res_y = 256
+water_reflection_ssr = true
+water_simulation_quality = "medium"
+water_surface_wave_sim_quality = "medium"
+water_tessellation_quality = "low"
+weapon_max_texture_quality = "low"
+world_height_shadow_quality = 0.0
+rt_dynamic_shadows = false
+
+[title]
+console = "series-s"
+
+[dev]
+# Async compute off: we saw GPU hangs on the RX 7600 while looking for a cause (see README).
+compute_lanes = false
+# Only 2 threads unpack textures while the game simulates: fewer stutters.
+streaming_budget = 2
+
+[run]
+# For 16 GB of RAM. Leave this line out with 32 GB or more.
+keep_free = "6G"

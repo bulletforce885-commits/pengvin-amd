@@ -2,7 +2,8 @@
 //! Slot 0 of every image array is a 1x1 zeroed image: a released slot points back at it and is reused only once every list recording then is reset and the card passed those submissions ([`give_back`]).
 //! Rewriting an entry a pending command buffer uses is outside the Vulkan spec (`UPDATE_UNUSED_WHILE_PENDING` covers only unused entries); the README's debt says what it costs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use crate::fast_hash::FastMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -322,15 +323,15 @@ fn dummy_view(binding: u32) -> (usize, u32, VkFormat, u32) {
 
 struct Slots {
     most: u32,
-    next: HashMap<u32, u32>,
-    free: HashMap<u32, Vec<u32>>,
+    next: FastMap<u32, u32>,
+    free: FastMap<u32, Vec<u32>>,
     retired: Arc<Mutex<Vec<(u32, u32)>>>,
-    views: HashMap<VkImageView, Vec<(u32, u32)>>,
-    samplers: HashMap<crate::vk::SamplerDesc, (VkSampler, u32)>,
-    literals: HashMap<LiteralKey, u32>,
+    views: FastMap<VkImageView, Vec<(u32, u32)>>,
+    samplers: FastMap<crate::vk::SamplerDesc, (VkSampler, u32)>,
+    literals: FastMap<LiteralKey, u32>,
     next_literal: u32,
-    live: HashMap<u32, u64>,
-    full: HashMap<u32, u64>,
+    live: FastMap<u32, u64>,
+    full: FastMap<u32, u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -356,15 +357,15 @@ impl Slots {
     fn new(most: u32) -> Self {
         Self {
             most,
-            next: HashMap::new(),
-            free: HashMap::new(),
+            next: FastMap::default(),
+            free: FastMap::default(),
             retired: Arc::default(),
-            views: HashMap::new(),
-            samplers: HashMap::new(),
-            literals: HashMap::new(),
+            views: FastMap::default(),
+            samplers: FastMap::default(),
+            literals: FastMap::default(),
             next_literal: FIRST_LITERAL_SLOT,
-            live: HashMap::new(),
-            full: HashMap::new(),
+            live: FastMap::default(),
+            full: FastMap::default(),
         }
     }
 

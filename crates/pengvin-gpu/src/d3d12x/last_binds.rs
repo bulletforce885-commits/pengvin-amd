@@ -145,7 +145,7 @@ fn newest(lists: Vec<Arc<Binds>>) -> Vec<Recent> {
     binds
 }
 
-fn summary(binds: &[Recent], unfinished: &std::collections::HashMap<u64, u16>) -> Option<String> {
+fn summary(binds: &[Recent], unfinished: &crate::fast_hash::FastMap<u64, u16>) -> Option<String> {
     if binds.is_empty() {
         return None;
     }

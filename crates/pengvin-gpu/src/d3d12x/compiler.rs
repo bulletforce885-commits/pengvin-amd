@@ -916,6 +916,10 @@ fn trim_glibc_heaps(force: bool) {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim_glibc_heaps(_force: bool) {}
 
+pub(crate) fn should_trim_after_heavy(has_by_rss: bool, host_ram_bytes: Option<u64>) -> bool {
+    has_by_rss || host_ram_bytes.is_some_and(|bytes| bytes <= 24 * GIB)
+}
+
 impl Drop for HeavyPermit<'_> {
     fn drop(&mut self) {
         let (has_by_rss, drained_all) = {
@@ -962,18 +966,31 @@ impl Drop for HeavyPermit<'_> {
             drop(held);
             // Smaller compiles may fit where this one was, more than one of them.
             self.sem.released.notify_all();
+        } else if should_trim_after_heavy(false, host_memory_bytes()) {
+            // On <= 24 GiB RAM Linux hosts (e.g. 16 GB RADV rigs), still return freed glibc
+            // compiler arena pages after heavy builds via the cooldown-gated `trim_glibc_heaps`.
+            trim_glibc_heaps(drained_all);
         }
+    }
+}
+
+pub(crate) fn default_workers(partitioned_workers: usize, host_threads: usize) -> usize {
+    if partitioned_workers != 0 {
+        return partitioned_workers;
+    }
+    let excess = host_threads.saturating_sub(TITLE_PROCESSORS.count_ones() as usize);
+    if excess >= 2 {
+        excess
+    } else {
+        // On single-domain CPUs with <= 14 threads (e.g. Ryzen 5 5500 6c/12t), avoid collapsing
+        // background shader compilation to 1 worker; reserve ~25% of threads at nice 19 instead.
+        (host_threads / 4).clamp(1, 4)
     }
 }
 
 pub(crate) fn workers() -> usize {
     let n = match WORKERS.load(Ordering::Relaxed) {
-        0 => match worker_processors() {
-            0 => host_threads()
-                .saturating_sub(TITLE_PROCESSORS.count_ones() as usize)
-                .max(1),
-            n => n,
-        },
+        0 => default_workers(worker_processors(), host_threads()),
         n => n,
     };
     crate::d3d12x::backend::compile_policy().clamp_workers(
@@ -1255,5 +1272,28 @@ mod trim_tests {
                 "{label}: live RSS exceeded checkpoint"
             );
         }
+    }
+
+    #[test]
+    fn compiler_workers_scale_on_single_domain_12_thread_cpu() {
+        // REG-001: Ryzen 5 5500 (OneDomain, 6c/12t) previously collapsed to 1 worker.
+        assert_eq!(default_workers(0, 12), 3);
+        assert_eq!(default_workers(0, 8), 2);
+        assert_eq!(default_workers(0, 4), 1);
+        assert_eq!(default_workers(0, 16), 2);
+        assert_eq!(default_workers(0, 24), 10);
+        // Partitioned CPUs keep their explicit worker partition count.
+        assert_eq!(default_workers(6, 12), 6);
+    }
+
+    #[test]
+    fn radv_heavy_permit_triggers_glibc_trim_on_16gb_host() {
+        // REG-002: RADV runs without `by_rss`, so <= 24 GiB RAM hosts must still trim arenas.
+        assert!(should_trim_after_heavy(false, Some(15 * GIB)));
+        assert!(should_trim_after_heavy(false, Some(16 * GIB)));
+        assert!(should_trim_after_heavy(false, Some(24 * GIB)));
+        assert!(!should_trim_after_heavy(false, Some(32 * GIB)));
+        assert!(!should_trim_after_heavy(false, None));
+        assert!(should_trim_after_heavy(true, Some(64 * GIB)));
     }
 }

@@ -248,6 +248,16 @@ const PREGROW: [(pengvin_game::pager::Kind, usize); 2] = [
     (pengvin_game::pager::Kind::Gpu, 3 << 29),
 ];
 
+/// `PENGVIN_PREGROW_RAM=1` (off by default): the GPU blocks grown at load are made in RAM and none is
+/// bound to card memory ahead of its use, so all of [`PREGROW`] is made whatever the card holds.
+///
+/// Bound ahead, growth ends for good the first time the title's own memory leaves the card no room,
+/// about 0.3 s in: 750 to 1,000 MiB of the 1,536 were made in 34 of 42 runs, and the rest while
+/// driving. The blocks that were bound go back to RAM moments later, as they are not used yet.
+fn pregrows_in_ram() -> bool {
+    std::env::var("PENGVIN_PREGROW_RAM").is_ok_and(|v| v == "1")
+}
+
 fn load_stock(runtime: &Runtime) -> usize {
     if runtime.integrated || pengvin_gpu::device_vendor_id() != Some(0x1002) {
         return 0;
@@ -300,6 +310,7 @@ fn start_pool_maker() {
                 pager_vram::refresh_budget(pager_card);
                 start_vram_reclaimer(runtime, pager_card);
             }
+            let in_ram = pregrows_in_ram();
             let mut grown = [0usize; 2];
             let mut stopped = [false; 2];
             let mut until_sample = 0;
@@ -312,7 +323,7 @@ fn start_pool_maker() {
                         if grown[i] >= target || stopped[i] {
                             break;
                         }
-                        if vram && kind == pengvin_game::pager::Kind::Gpu && !pager_vram::can_pregrow() {
+                        if vram && !in_ram && kind == pengvin_game::pager::Kind::Gpu && !pager_vram::can_pregrow() {
                             stopped[i] = true;
                             break;
                         }
@@ -325,7 +336,9 @@ fn start_pool_maker() {
                         }
                         let mut owner = super::held::hold(Holder::Grow, &runtime.owner);
                         let Some(owner) = owner.as_mut() else { break };
-                        if owner.pager.host_mut().pregrow(kind) {
+                        let host = owner.pager.host_mut();
+                        let made = if in_ram { host.pregrow_in_ram(kind) } else { host.pregrow(kind) };
+                        if made {
                             until_sample -= 1;
                             grown[i] += super::backing::GRAIN;
                             progressed = true;
@@ -372,8 +385,10 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
         .spawn(move || {
             let mut tick = 0u32;
             let mut prev_pressure = Pressure::Tight;
+            let watch = super::backing::stall_watch();
             loop {
                 std::thread::sleep(RESERVE_EVERY);
+                let started = std::time::Instant::now();
                 // Return slabs whose blocks finished retiring since the last tick before sampling
                 // VRAM, so `refresh_budget` sees the freed memory right away.
                 if prev_pressure != Pressure::Open {
@@ -401,6 +416,9 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
                 }
                 if keep != 0 {
                     pager_vram::keep_free(keep);
+                }
+                if watch.is_some_and(|least| started.elapsed() >= least) {
+                    tracing::info!(us = started.elapsed().as_micros() as u64, ?pressure, "pager vram: a slow tick");
                 }
             }
         });

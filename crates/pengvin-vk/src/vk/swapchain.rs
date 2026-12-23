@@ -20,6 +20,23 @@ mod warp;
 const FRAMES_IN_FLIGHT: usize = 3;
 const PRESENT_WAIT_NS: u64 = 100_000_000;
 
+/// Breakdown of CPU time spent inside `SwapchainPresenter::present_sampled_timed`, filled only
+/// when requested (zero overhead when `present_steps()` is disabled).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentBreakdown {
+    pub acquire_us: u64,
+    pub compose_us: u64,
+    pub queue_present_us: u64,
+}
+
+impl PresentBreakdown {
+    pub fn total_us(self) -> u64 {
+        self.acquire_us
+            .saturating_add(self.compose_us)
+            .saturating_add(self.queue_present_us)
+    }
+}
+
 /// Live VSync override (`0` = default / follow `display.vsync`, `1` = off / mailbox or immediate, `2` = on / FIFO).
 static LIVE_VSYNC: AtomicU8 = AtomicU8::new(0);
 static LIVE_RESIZE_GEN: AtomicU32 = AtomicU32::new(0);
@@ -1123,9 +1140,31 @@ impl SwapchainPresenter {
         attempt: &mut Option<PresentAttempt>,
         retired: &mut Vec<Arc<NativeImage>>,
     ) -> Result<bool, VkError> {
+        self.present_sampled_timed(frame, planes, output, title_frame, attempt, retired, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_sampled_timed(
+        &mut self,
+        frame: &crate::frame::FrameContext,
+        planes: &[Plane],
+        output: Output,
+        title_frame: u64,
+        attempt: &mut Option<PresentAttempt>,
+        retired: &mut Vec<Arc<NativeImage>>,
+        breakdown: Option<&mut PresentBreakdown>,
+    ) -> Result<bool, VkError> {
         self.invalidate_held()?;
         let slot = self.frame_index;
-        let presented = self.present_acquired(frame, planes, output, title_frame, attempt, retired);
+        let presented = self.present_acquired(
+            frame,
+            planes,
+            output,
+            title_frame,
+            attempt,
+            retired,
+            breakdown,
+        );
         if let Err(VkError::Vulkan(op, VK_ERROR_DEVICE_LOST)) = &presented {
             let why = match *op {
                 "vkQueueSubmit2" => "VK_ERROR_DEVICE_LOST in vkQueueSubmit2",
@@ -1191,6 +1230,7 @@ impl SwapchainPresenter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn present_acquired(
         &mut self,
         frame: &crate::frame::FrameContext,
@@ -1199,6 +1239,7 @@ impl SwapchainPresenter {
         title_frame: u64,
         attempt: &mut Option<PresentAttempt>,
         retired: &mut Vec<Arc<NativeImage>>,
+        mut breakdown: Option<&mut PresentBreakdown>,
     ) -> Result<bool, VkError> {
         let mut observation = crate::frame::Observation(None);
         if planes.is_empty() || pengvin_win32::psm::ending() {
@@ -1280,6 +1321,7 @@ impl SwapchainPresenter {
             }
         }
 
+        let t_acquire = breakdown.is_some().then(std::time::Instant::now);
         let acquire = crate::light::start();
         let acquiring = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Acquire);
         let Some(acq_res) = self.acquire_image(acquire_sem) else { return Ok(false) };
@@ -1297,6 +1339,11 @@ impl SwapchainPresenter {
             return Err(VkError::Vulkan("vkAcquireNextImageKHR", acq_res));
         }
         drop(acquiring);
+        if let (Some(bd), Some(t0)) = (breakdown.as_deref_mut(), t_acquire) {
+            bd.acquire_us = bd
+                .acquire_us
+                .saturating_add(t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+        }
         crate::light::Counter::Acquire.since(acquire);
         let plan = crate::pacing::accept();
         let image_index = self.held[0].index;
@@ -1316,6 +1363,7 @@ impl SwapchainPresenter {
             _ => None,
         };
         if let Some(frames) = to_acquire {
+            let t_extra_acq = breakdown.is_some().then(std::time::Instant::now);
             for k in 0..frames {
                 let semaphore = self.dlssg.as_ref().unwrap().acquire_semaphore(slot, k);
                 let Some(result) = self.acquire_image(semaphore) else { return Ok(false) };
@@ -1330,12 +1378,17 @@ impl SwapchainPresenter {
                     other => return Err(VkError::Vulkan("vkAcquireNextImageKHR(generated)", other)),
                 }
             }
+            if let (Some(bd), Some(t0)) = (breakdown.as_deref_mut(), t_extra_acq) {
+                bd.acquire_us = bd
+                    .acquire_us
+                    .saturating_add(t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+            }
             if self.held.len() == 1 {
                 generation = None;
             }
         }
 
-
+        let t_compose = breakdown.is_some().then(std::time::Instant::now);
         VkError::check("vkResetCommandBuffer(present)", unsafe {
             (self.ctx.dev.reset_command_buffer)(cmd, 0)
         })?;
@@ -1747,6 +1800,10 @@ impl SwapchainPresenter {
         let paced_plain = recorded.is_none() && allow_dlssg && self.dlssg.is_some();
         let guard = (recorded.is_none() && !paced_plain).then(super::shown::presenting);
         // No first pixel of this present goes out before its call begins: the lower bound of when it went out.
+        if let (Some(bd), Some(t0)) = (breakdown.as_deref_mut(), t_compose) {
+            bd.compose_us = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        }
+        let t_queue_present = breakdown.is_some().then(std::time::Instant::now);
         let handed = std::time::Instant::now();
         let handing = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Present);
         let direct = recorded.is_none() && chain.amd.is_none() && !paced_plain;
@@ -1777,6 +1834,9 @@ impl SwapchainPresenter {
             unsafe { (self.ctx.dev.queue_present_khr.unwrap())(*q, &present_info) }
         };
         drop(handing);
+        if let (Some(bd), Some(t0)) = (breakdown.as_deref_mut(), t_queue_present) {
+            bd.queue_present_us = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        }
         if present_accepted(pres_res) {
             // When the generator normally owns presentation there is no present-wait
             // thread to report a mode change or a new swapchain's refresh in the menu.
@@ -1947,6 +2007,7 @@ fn hud_after_generation(shows_over: bool, split: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::vk::swapchain::PresentBreakdown;
     use super::{hud_after_generation, present_timing};
     use crate::pacing::schedule::{Display, Schedule};
     use crate::vk::ffi::VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT;
@@ -2044,5 +2105,15 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn present_breakdown_defaults_to_zero_and_sums_stages() {
+        let mut bd = PresentBreakdown::default();
+        assert_eq!(bd.total_us(), 0);
+        bd.acquire_us = 12_300;
+        bd.compose_us = 4_200;
+        bd.queue_present_us = 75_000;
+        assert_eq!(bd.total_us(), 91_500);
     }
 }

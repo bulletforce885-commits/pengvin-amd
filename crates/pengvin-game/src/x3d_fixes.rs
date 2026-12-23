@@ -135,6 +135,37 @@ pub mod fw_pool_guard {
         0x48,
     ];
 
+    /// Global holding the pointer to the bit mask of slots with work. The original tests its slot's bit before anything
+    /// else (`mov rax, [rip+..]; mov eax, [rax+r12*4]; bt eax, ecx; jb`) and returns when it is clear.
+    pub const PENDING_RVA: usize = 0x77A_CCD8;
+    /// The bytes of that test, from just past the prologue (`+0x524_7970..+0x524_7998`).
+    pub const PENDING_TEST: [u8; 24] = [
+        0x48, 0x8B, 0x05, 0x61, 0x53, 0x56, 0x02, 0x41, 0x89, 0xCC, 0x41, 0xC1, 0xEC, 0x05, 0x42, 0x8B,
+        0x04, 0xA0, 0x0F, 0xA3, 0xC8, 0x72, 0x11, 0x48,
+    ];
+    /// Address of the mask pointer once the test is verified and `PENGVIN_FWPOOL_PEEK=1`; 0 keeps the lock on every slot.
+    static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+    /// Whether the slot's bit is clear in the mask `at` points to, so the original would return at once.
+    ///
+    /// # Safety
+    /// `at` is 0 or the address of a pointer that is null or names a mask covering `slot`.
+    #[inline(always)]
+    pub(super) unsafe fn nothing_pending(at: usize, slot: u32) -> bool {
+        if at == 0 {
+            return false;
+        }
+        // SAFETY: forwarded from the caller; the same two aligned loads the original starts with.
+        unsafe {
+            let mask = (*(at as *const AtomicUsize)).load(Ordering::Acquire);
+            if mask == 0 {
+                return false;
+            }
+            let word = (mask as *const std::sync::atomic::AtomicU32).add(slot as usize >> 5);
+            (*word).load(Ordering::Acquire) >> (slot & 31) & 1 == 0
+        }
+    }
+
     struct RecursiveMutex(UnsafeCell<std::mem::MaybeUninit<libc::pthread_mutex_t>>);
 
     // SAFETY: `pthread_mutex_t` is initialized exactly once in-place under `Once` before its
@@ -190,6 +221,10 @@ pub mod fw_pool_guard {
     }
 
     extern "win64" fn guarded_fw_pool_worker(slot_idx: u32) {
+        // SAFETY: `PENDING` is 0 or the title's own global, verified at install.
+        if unsafe { nothing_pending(PENDING.load(Ordering::Relaxed), slot_idx) } {
+            return;
+        }
         let lock = mutex();
         // SAFETY: initialized before the detour is placed; recursive on the owning thread.
         unsafe {
@@ -229,6 +264,18 @@ pub mod fw_pool_guard {
                 "fwPool guard: not placed, prologue bytes differ"
             );
             return;
+        }
+        if std::env::var_os("PENGVIN_FWPOOL_PEEK").is_some_and(|v| v == "1") {
+            let test = target + FWPOOL_PROLOGUE.len();
+            let fits = |rva: usize, len: usize| rva.checked_add(len).is_some_and(|end| end <= size);
+            // SAFETY: bounds checked first; caller guarantees mapped image.
+            let known = fits(FWPOOL_RVA, FWPOOL_PROLOGUE.len() + PENDING_TEST.len())
+                && fits(PENDING_RVA, 8)
+                && unsafe { std::slice::from_raw_parts(test as *const u8, PENDING_TEST.len()) } == PENDING_TEST;
+            if known {
+                PENDING.store(base + PENDING_RVA, Ordering::Release);
+            }
+            tracing::info!(on = known, "fwPool guard: slots without work skip the lock (PENGVIN_FWPOOL_PEEK=1)");
         }
         // Pre-initialize the recursive mutex before patching so workers never race on init.
         let _ = mutex();
@@ -544,6 +591,26 @@ mod tests {
             assert_eq!(libc::pthread_mutex_unlock(lock), 0);
         }
         let _ = fw_pool_guard::stats();
+    }
+
+    #[test]
+    fn fw_pool_peek_skips_only_slots_whose_bit_is_clear() {
+        let mask = [0x8000_0001u32, 0, 0x10];
+        let at = mask.as_ptr() as usize;
+        let here = &raw const at as usize;
+        let null = 0usize;
+        // SAFETY: a live pointer to a mask of 96 slots, a null mask, and no mask at all.
+        unsafe {
+            for slot in 0..96 {
+                assert_eq!(fw_pool_guard::nothing_pending(here, slot), ![0, 31, 68].contains(&slot), "{slot}");
+            }
+            assert!(!fw_pool_guard::nothing_pending(&raw const null as usize, 5));
+            assert!(!fw_pool_guard::nothing_pending(0, 5));
+        }
+        // The mask's address in the verified test: the instruction ends 7 bytes in and holds a rip-relative offset.
+        let rel = i32::from_le_bytes(fw_pool_guard::PENDING_TEST[3..7].try_into().unwrap());
+        let next = fw_pool_guard::FWPOOL_RVA + fw_pool_guard::FWPOOL_PROLOGUE.len() + 7;
+        assert_eq!(next.wrapping_add_signed(rel as isize), fw_pool_guard::PENDING_RVA);
     }
 
     #[test]

@@ -311,10 +311,21 @@ fn title_handle() -> Option<WindowHandle> {
         .map(|w| w.handle)
 }
 
+/// `PENGVIN_FOCUS_ALWAYS=1`: the title is told it has the focus whenever its window exists, so an unattended
+/// benchmark starts on a second monitor while the keyboard stays with another window. Keys still come only
+/// with the real focus (`keys_down`).
+fn focus_always() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    *ALWAYS.get_or_init(|| std::env::var("PENGVIN_FOCUS_ALWAYS").is_ok_and(|value| value == "1"))
+}
+
 pub fn focused() -> bool {
     let Some(handle) = title_handle() else {
         return false;
     };
+    if focus_always() {
+        return true;
+    }
     match (display().ok(), handle) {
         (Some(DisplayServer::Wayland(d)), WindowHandle::Wayland(_)) => d.focused(),
         (Some(DisplayServer::X11(d)), WindowHandle::X11(xid)) => d.focus() == Some(xid),

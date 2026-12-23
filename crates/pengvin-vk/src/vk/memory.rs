@@ -72,6 +72,51 @@ fn compact_invalid_backoff(streak: u32) -> Duration {
 
 static COMPACT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static COMPACT_DIAG: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static VRAM_LADDER: Mutex<Option<crate::d3d12x::vram_ladder::VramLadder>> = Mutex::new(None);
+static VRAM_LADDER_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn effective_vram_low(
+    sample: crate::d3d12x::accounts::BudgetSample,
+    level: crate::d3d12x::vram_ladder::PressureLevel,
+) -> bool {
+    sample.vram_low() || level >= crate::d3d12x::vram_ladder::PressureLevel::TrimOptional
+}
+
+fn current_vram_ladder_level() -> crate::d3d12x::vram_ladder::PressureLevel {
+    match VRAM_LADDER_LEVEL.load(Ordering::Relaxed) {
+        1 => crate::d3d12x::vram_ladder::PressureLevel::TrimOptional,
+        2 => crate::d3d12x::vram_ladder::PressureLevel::TightCompact,
+        3 => crate::d3d12x::vram_ladder::PressureLevel::AggressiveTrim,
+        _ => crate::d3d12x::vram_ladder::PressureLevel::Normal,
+    }
+}
+
+fn update_vram_ladder(
+    sample: crate::d3d12x::accounts::BudgetSample,
+) -> crate::d3d12x::vram_ladder::PressureLevel {
+    let mut guard = VRAM_LADDER.lock().unwrap_or_else(|e| e.into_inner());
+    let ladder = match guard.as_mut() {
+        Some(l) => l,
+        None => {
+            let Some(created) = crate::d3d12x::vram_ladder::VramLadder::for_budget(sample.vram_total, true) else {
+                return crate::d3d12x::vram_ladder::PressureLevel::Normal;
+            };
+            guard.insert(created)
+        }
+    };
+    if let Some((from, to)) = ladder.update(sample) {
+        VRAM_LADDER_LEVEL.store(to as u8, Ordering::Relaxed);
+        tracing::info!(
+            "vram_ladder: {:?} -> {:?} (vram={} / {} MiB, evicted={} MiB)",
+            from,
+            to,
+            sample.vram_used >> 20,
+            sample.vram_total >> 20,
+            sample.evicted_vram >> 20
+        );
+    }
+    ladder.level()
+}
 
 fn noted(counter: &AtomicU64, n: u64) {
     if pengvin_probe::ON {
@@ -2711,7 +2756,8 @@ impl Heap {
         }
         let pool = self.ctx.host().pool;
         let unified = kind == self.pages || self.title == Some(kind);
-        if (unified && crate::d3d12x::accounts::cached_budget_sample().vram_low())
+        let sample = crate::d3d12x::accounts::cached_budget_sample();
+        if (unified && effective_vram_low(sample, current_vram_ladder_level()))
             || (crate::um::tight() && (unified || device_local(self.ctx, kind)))
         {
             pool.most_spare.min(pool.block)
@@ -3149,7 +3195,13 @@ impl Heap {
         let pool = self.ctx.host().pool;
         let mut budget: HashMap<u32, bool> = HashMap::new();
         let mut pressure: HashMap<u32, bool> = HashMap::new();
-        let low = self.title.is_some() && crate::d3d12x::accounts::cached_budget_sample().vram_low();
+        let sample = crate::d3d12x::accounts::cached_budget_sample();
+        let ladder_level = if self.title.is_some() {
+            update_vram_ladder(sample)
+        } else {
+            crate::d3d12x::vram_ladder::PressureLevel::Normal
+        };
+        let low = self.title.is_some() && effective_vram_low(sample, ladder_level);
         for (kind, lock) in self.kinds.iter().enumerate() {
             if EXIT_GATE.is_stopped() {
                 return;
@@ -4205,5 +4257,43 @@ mod zero_tests {
                 .expect("self-exit must not deadlock");
             assert!(peer_done_at_return, "peer grower must be finished when worker stop() returns");
         });
+    }
+
+    #[test]
+    fn compact_policy_uses_shared_gtt_threshold_for_small_gtt() {
+        // REG-003: 7.5 GiB GTT host with 3.5 GiB free (between 3072 MiB and 4096 MiB)
+        // must agree between `accounts::BudgetSample::gtt_deficit()` and `CompactPolicy`.
+        const MIB: u64 = 1 << 20;
+        let sample = crate::d3d12x::accounts::BudgetSample {
+            vram_used: 4096 * MIB,
+            vram_total: 8192 * MIB,
+            gtt_used: 4096 * MIB,
+            gtt_total: 7680 * MIB,
+            evicted_vram: 0,
+        };
+        assert!(sample.gtt_deficit() > 0);
+        assert_eq!(CompactPolicy::from_budget(sample), CompactPolicy::tight());
+
+        let healthy = crate::d3d12x::accounts::BudgetSample {
+            gtt_used: 2048 * MIB,
+            ..sample
+        };
+        assert_eq!(healthy.gtt_deficit(), 0);
+        assert_eq!(CompactPolicy::from_budget(healthy), CompactPolicy::comfortable());
+    }
+
+    #[test]
+    fn vram_ladder_pressure_triggers_tight_spare_limit_before_eviction() {
+        const MIB: u64 = 1 << 20;
+        let sample = crate::d3d12x::accounts::BudgetSample {
+            vram_used: 6554 * MIB, // 80% of 8 GiB, above slow-link ceiling while raw vram_low() is still false
+            vram_total: 8192 * MIB,
+            gtt_used: 0,
+            gtt_total: 0,
+            evicted_vram: 0,
+        };
+        assert!(!sample.vram_low());
+        assert!(!effective_vram_low(sample, crate::d3d12x::vram_ladder::PressureLevel::Normal));
+        assert!(effective_vram_low(sample, crate::d3d12x::vram_ladder::PressureLevel::TrimOptional));
     }
 }

@@ -24,7 +24,14 @@
 //! the blocks no extent uses, those idle longest first (hidden at both windows, pool freed), and
 //! when that is not enough it goes past the cap, counted, rather than be refused.
 
+mod calm;
+mod gather;
+mod watch;
+pub(super) use watch::least as stall_watch;
+mod whole;
+
 use super::{BTreeMap, Host, PAGE, StreamPagerOwner};
+use crate::title::assets;
 use std::ops::Range;
 use std::time::Instant;
 use pengvin_game::pager::Kind;
@@ -98,16 +105,29 @@ pub(super) struct StockPlan {
     started: bool,
     adaptive: bool,
     previous_blocks: Option<usize>,
+    calm: Option<calm::Calm>,
+    /// Huge pages gathered before a block is made while the title runs; 0 for none.
+    gather: usize,
+    collapse: bool,
+    rest: gather::Rest,
+    /// Free 2 MiB pages a block that can wait is made with; 0 to make it whatever is free.
+    whole: usize,
+    watch: watch::Watch,
+    costs: gather::Costs,
+    /// The first refill, while the title loads, has run.
+    loaded: bool,
 }
 
 impl StockPlan {
     pub(super) fn new(adaptive: bool) -> Self {
         let target = if adaptive { [512, 64] } else { STOCK_TARGET };
-        Self { budget: Default::default(), target, started: false, adaptive, previous_blocks: None }
+        let calm = calm::Calm::from_env(Instant::now());
+        let target = calm.as_ref().map_or(target, |calm| [target[0], calm.blocks]);
+        Self { budget: Default::default(), target, started: false, adaptive, previous_blocks: None, calm, gather: gather::from_env(), collapse: gather::collapses(), rest: Default::default(), whole: whole::from_env(), watch: watch::Watch::from_env(), costs: gather::Costs::new(Instant::now()), loaded: false }
     }
 
     fn refill_target(&mut self, have: [usize; 2]) -> [usize; 2] {
-        if self.started {
+        if self.started && self.calm.is_none() {
             for ((target, left), max) in self.target.iter_mut().zip(have).zip(STOCK_TARGET) {
                 if left <= *target / 2 {
                     *target = (*target * 2).min(max);
@@ -122,6 +142,7 @@ impl StockPlan {
         let have = stock_levels();
         let idle = have[0] * PAGE + have[1] * GRAIN;
         let budget = self.budget.limit(idle, integrated);
+        let loaded = std::mem::replace(&mut self.loaded, true);
         let [pages, blocks] = self.refill_target(have);
         let page_limit = pages.min(budget / 2 / PAGE);
         let block_limit = (budget - page_limit * PAGE) / GRAIN;
@@ -148,17 +169,58 @@ impl StockPlan {
             let step = demand.clamp(1, blocks / 16);
             target[1] = target[1].min(reserve).min(have[1] + step);
         }
+        if loaded && let Some(calm) = &mut self.calm {
+            target[1] = calm.target(have[1], blocks.min(block_limit), Instant::now());
+        }
         for (slot, len) in [(0, PAGE), (1, GRAIN)] {
-            for _ in have[slot]..target[slot] {
+            let gathers = loaded && slot == 1 && self.gather != 0;
+            // With whole pages asked for, the next block a gathering may come before.
+            let mut due = have[slot];
+            for i in have[slot]..target[slot] {
+                // Asked for whole pages, memory is put together only while they are not there:
+                // a gathering writes `gather` pages for the one a calm moment makes a block of.
+                let whole_free = loaded && slot == 1 && self.whole != 0 && whole::ready(self.whole);
+                let turn = if self.whole != 0 { i >= due } else { (i - have[slot]).is_multiple_of(self.gather) };
+                if gathers && !whole_free && turn && self.rest.over(Instant::now()) {
+                    due = i + self.gather;
+                    let before = self.watch.before();
+                    let started = Instant::now();
+                    let got = gather::gather(self.gather, self.collapse);
+                    self.rest.after(got, Instant::now());
+                    self.costs.gathered(started);
+                    self.watch.gathered(before);
+                }
+                if loaded
+                    && slot == 1
+                    && self.whole != 0
+                    && i >= calm::LOW
+                    && !whole_free
+                    && !whole::ready(self.whole)
+                {
+                    self.costs.put_off();
+                    break;
+                }
+                let before = if loaded && slot == 1 { self.watch.before() } else { None };
+                let started = Instant::now();
                 let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
                     break;
                 };
                 STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
                 made = true;
+                if let Some(before) = before {
+                    self.watch.after(&before, started.elapsed(), i);
+                }
+                if loaded {
+                    self.costs.made(started);
+                }
                 if slot == 1 {
                     available += 1;
                 }
             }
+        }
+        self.costs.report(available, Instant::now());
+        if let Some(calm) = &mut self.calm {
+            calm.left(available);
         }
         if self.previous_blocks.is_some() || (self.adaptive && extra_blocks != 0 && !integrated && available > blocks) {
             self.previous_blocks = Some(available);
@@ -1180,6 +1242,16 @@ impl<V: Views> ProviderBacking<V> {
     /// Bound at its first commit instead, a bind took a title thread up to 35 ms in the load's
     /// burst, and the kernel moved no less of the title's memory out of card memory.
     pub(crate) fn pregrow(&mut self, kind: Kind) -> bool {
+        self.pregrow_block(kind, true)
+    }
+
+    /// [`Self::pregrow`], with the block left in RAM: the commit that uses it binds it to card
+    /// memory, as it does a block [`Self::reclaim_vram`] took back before its first use.
+    pub(crate) fn pregrow_in_ram(&mut self, kind: Kind) -> bool {
+        self.pregrow_block(kind, false)
+    }
+
+    fn pregrow_block(&mut self, kind: Kind, bind: bool) -> bool {
         if self.backed + GRAIN > self.cap {
             return false;
         }
@@ -1198,7 +1270,7 @@ impl<V: Views> ProviderBacking<V> {
         }
         let range = self.block_range(index);
         let shown = self.show_part(index, range.start, range.end)
-            && (!self.wants_vram(kind) || self.bind_block(index));
+            && (!bind || !self.wants_vram(kind) || self.bind_block(index));
         self.counts.pregrown += u64::from(shown);
         shown
     }
@@ -1697,6 +1769,7 @@ impl StreamPagerOwner<ProviderBacking> {
             }
             return Err(Refusal::Registration);
         }
+        assets::open(cpu);
         Ok(owner)
     }
 }
@@ -1774,7 +1847,9 @@ impl<V: Views> Host for ProviderBacking<V> {
                 .any(|index| self.blocks.get(&index).is_some_and(|block| block.stuck))
     }
 
-    fn released(&mut self, _: usize, _: usize) {}
+    fn released(&mut self, at: usize, len: usize) {
+        assets::released(at, len);
+    }
 
     fn unmapped(&mut self, _: usize, _: usize) {}
 }
@@ -2546,6 +2621,24 @@ mod tests {
         assert_eq!(host.counts().calls, calls, "a commit there makes no call");
         assert!(host.pregrow(Kind::Cpu));
         assert_eq!(host.views.vram_calls.len(), 1);
+    }
+
+    #[test]
+    fn vram_a_block_grown_in_ram_is_bound_by_the_commit_that_uses_it() {
+        let mut host = vram_backing(Fake::default());
+        assert!(host.pregrow_in_ram(Kind::Gpu));
+        assert_eq!(host.counts().pregrown, 1);
+        assert_eq!(host.counts().vram_blocks, 0);
+        assert!(host.views.vram_calls.is_empty(), "nothing is bound ahead");
+        assert!(host.views.shows(block(3), GRAIN), "the card reads the block's RAM");
+        let made = host.counts().made;
+        assert!(host.commit(block(3), PAGE, Kind::Gpu));
+        assert_eq!(host.counts().made, made, "no block is made for the commit");
+        assert_eq!(host.views.vram_calls, [(true, B + 3 * GRAIN)]);
+        // A driver that refuses binds does not end the growth.
+        let mut host = vram_backing(Fake { refuse_bind: true, ..Fake::default() });
+        assert!(host.pregrow_in_ram(Kind::Gpu));
+        assert_eq!(host.counts().vram_bind_failed, 0);
     }
 
     fn placed_page() -> [Chunk; 1] {

@@ -783,7 +783,7 @@ impl HostRtEngine {
         let (read, tables, dead) = ledger.collect_with_tables(&RunCard);
         drop(ledger);
         if !dead.is_empty() {
-            crate::d3d12x::sync::retire_submitted(dead);
+            crate::pager_vram::after_active_submits(dead);
         }
         for table in tables {
             self.remap_pool.retire(table);

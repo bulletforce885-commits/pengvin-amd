@@ -5,6 +5,7 @@
 //! (GPL-3.0-or-later; see `THIRD-PARTY.md`).
 
 mod buffers;
+pub mod burst;
 pub mod handles;
 pub mod kept;
 pub mod spare;
@@ -301,6 +302,8 @@ pub struct Streamed<T, U, D = ()> {
     shelf: Arc<Shelf>,
     ops: Mutex<Vec<Op<T, U>>>,
     partial_shows: AtomicU64,
+    /// How many ops the last [`Streamed::take_part`] left for the next frame, and what the queue held then.
+    held_back: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -332,6 +335,7 @@ impl<T, U, D: Default> Streamed<T, U, D> {
             shelf: Arc::new(Shelf::new()),
             ops: Mutex::new(Vec::new()),
             partial_shows: AtomicU64::new(0),
+            held_back: AtomicUsize::new(0),
         }
     }
 
@@ -964,6 +968,23 @@ impl<T, U, D: Default> Streamed<T, U, D> {
     pub fn take(&self) -> Vec<Op<T, U>> {
         self.drain_unrun();
         std::mem::take(&mut *locked(&self.ops))
+    }
+
+    /// [`Streamed::take`] with at most `uploads` uploads that can wait (see [`burst::split`]): the rest stays at the
+    /// front of the queue, in order. The caller holds what orders the takes.
+    pub fn take_part(&self, uploads: usize, showing: impl Fn(u64) -> bool) -> Vec<Op<T, U>> {
+        self.drain_unrun();
+        let mut ops = locked(&self.ops);
+        let (now, later) = burst::split(std::mem::take(&mut *ops), uploads, showing);
+        self.held_back.store(later.len(), Release);
+        *ops = later;
+        now
+    }
+
+    /// Whether the queue holds only what the last [`Streamed::take_part`] left.
+    pub fn only_held_back(&self) -> bool {
+        let held = self.held_back.load(Acquire);
+        held != 0 && !self.shelf.has_unrun() && locked(&self.ops).len() == held
     }
 
     pub fn queued(&self) -> bool {

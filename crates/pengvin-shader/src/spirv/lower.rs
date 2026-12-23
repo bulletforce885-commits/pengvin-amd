@@ -655,7 +655,8 @@ const S28_GRID: ComputeProgram = ComputeProgram {
 fn is_s28_grid(program: &[u8], opts: &ShaderOptions) -> bool {
     opts.target.fast_shaders
         && fast_lds_ray_nodes(&opts.target)
-        && matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+        && (matches!(opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+            || (opts.target.gfx == super::HostGfx::Gfx11 && opts.target.gfx11_native_buffers))
         && opts.target.native_lanes()
         && !opts.target.nvidia_shapes
         && opts.wave64
@@ -848,8 +849,11 @@ pub(crate) fn lower_program<'a>(
     let plain_build = harness.is_none() && opts.probe.is_none();
     let clean_lanes = clean_lanes(opts, wave_halves, plain_build, rq.is_active());
     let native_lanes = opts.target.native_lanes() && clean_lanes;
-    let native_amd = native_lanes && opts.target.gfx != super::HostGfx::Gfx11;
-    let native_gfx12 = native_amd && opts.target.gfx == super::HostGfx::Gfx12;
+    let native_amd = native_lanes
+        && (opts.target.gfx != super::HostGfx::Gfx11 || opts.target.gfx11_native_buffers);
+    let native_gfx12 = native_amd
+        && (opts.target.gfx == super::HostGfx::Gfx12
+            || (opts.target.gfx == super::HostGfx::Gfx11 && opts.target.gfx11_native_buffers));
     let plain_wave32 = !opts.wave64 && quad_derivatives.is_none();
     let multi_mimg_compute = opts.stage == ShaderStage::Compute
         && plain_wave32
@@ -1955,7 +1959,7 @@ impl<'a> LoweringCtx<'a> {
 
     fn invariant_format(&mut self, body: &Region) -> Option<([usize; 2], u8, super::mem::TypedVSharp)> {
         if self.opts.stage != ShaderStage::Compute
-            || !matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx12)
+            || !matches!(self.opts.target.gfx, super::HostGfx::Gfx10_3 | super::HostGfx::Gfx11 | super::HostGfx::Gfx12)
             || !self.opts.target.native_lanes()
             || self.wave64
             || !self.native_buffers()

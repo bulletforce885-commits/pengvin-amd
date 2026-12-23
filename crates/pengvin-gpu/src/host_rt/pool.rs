@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use crate::fast_hash::FastMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use pengvin_probe::Mutex;
@@ -640,7 +641,7 @@ impl DeviceRing {
             self.spares.push(chunk);
         } else {
             self.gave_back(chunk.bytes(), 1);
-            crate::d3d12x::sync::retire_submitted(chunk.buf);
+            crate::pager_vram::after_active_submits(chunk.buf);
         }
     }
 
@@ -1058,14 +1059,14 @@ struct QueryTypeRing {
 
 pub struct QueryPoolRing {
     ctx: &'static VkContext,
-    by_type: HashMap<u32, QueryTypeRing>,
+    by_type: FastMap<u32, QueryTypeRing>,
 }
 
 impl QueryPoolRing {
     pub fn new(ctx: &'static VkContext) -> Self {
         Self {
             ctx,
-            by_type: HashMap::new(),
+            by_type: FastMap::default(),
         }
     }
 

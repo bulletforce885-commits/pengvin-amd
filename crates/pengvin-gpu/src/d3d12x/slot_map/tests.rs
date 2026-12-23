@@ -47,7 +47,7 @@ fn held_by(m: &SlotMap, id: u64) -> HeldSlots {
 }
 
 fn drained(m: &SlotMap, copies: &[(u64, Tsharp)], next: u64, prev_epoch: u64) -> usize {
-    m.table_copied_impl(copies, 0, next, prev_epoch, &[])
+    m.table_copied_impl(copies, &[], 0, next, prev_epoch, &[])
 }
 
 fn reread_dsts(m: &SlotMap, dsts: &[u64], next: u64) {
@@ -593,6 +593,62 @@ fn copied_indexed_image_handles_resolve_and_sampler_handles_do_not() {
 }
 
 #[test]
+fn resolve_cache_4k_uses_4096_sets_and_works_with_view_gens() {
+    let cache_4k = ResolveCache::with_sets(4096, true);
+    assert_eq!(cache_4k.sets.len(), 4096);
+    assert!(cache_4k.per_shard);
+
+    let mut saw_high = false;
+    for i in 0u32..512 {
+        let w: Tsharp = [0x4E56_0001, i.wrapping_mul(2654435761), i, 0, 256, 0, 0, 0];
+        let idx_2k = cache_index(&w, 2048);
+        let idx_4k = cache_index(&w, 4096);
+        assert!(idx_2k < 2048);
+        assert!(idx_4k < 4096);
+        // At 2048 sets the shift is 53 (identical to original `>> 53 & 2047`);
+        // at 4096 sets the shift is 52, so bit 11 must be populated.
+        if idx_4k >= 2048 {
+            saw_high = true;
+        }
+    }
+    assert!(saw_high, "4096-set cache_index must reach indices 2048..4096");
+}
+
+#[test]
+fn resolve_cache_separates_hits_gen_misses_and_conflict_misses() {
+    let w1: Tsharp = [0x4E56_0001, 1, 0, 0, 256, 0, 0, 0];
+    let w2: Tsharp = [0x4E56_0001, 2, 0, 0, 256, 0, 0, 0];
+    let w3: Tsharp = [0x4E56_0001, 3, 0, 0, 256, 0, 0, 0];
+    let s1 = Some(slot(0x1000, 11, 0));
+    let s2 = Some(slot(0x2000, 12, 0));
+
+    // 1. Empty set -> conflict/cold miss.
+    let mut set: [Option<Cached>; 2] = [None; 2];
+    assert_eq!(classify_set_lookup(&set, &w1, |_| 10).0, LookupKind::ConflictMiss);
+
+    // 2. Insert w1 at epoch 10, lookup at epoch 10 -> hit.
+    set[0] = Some(Cached { words: w1, epoch: 10, slot: s1 });
+    let (kind, got) = classify_set_lookup(&set, &w1, |_| 10);
+    assert_eq!(kind, LookupKind::Hit);
+    assert_eq!(got.and_then(|c| c.slot), s1);
+
+    // 3. Same words w1, bumped generation 11 -> generation miss.
+    assert_eq!(classify_set_lookup(&set, &w1, |_| 11).0, LookupKind::GenMiss);
+
+    // 4. Fill second way with w2, query colliding distinct key w3 -> conflict miss.
+    set[1] = Some(Cached { words: w2, epoch: 11, slot: s2 });
+    assert_eq!(classify_set_lookup(&set, &w3, |_| 11).0, LookupKind::ConflictMiss);
+}
+
+#[test]
+fn slotmap_prefetch_hint_is_off_by_default_and_safe_on_valid_row() {
+    assert!(!*SLOTMAP_PREFETCH, "PENGVIN_SLOTMAP_PREFETCH must default to off");
+    let row = SlotRow::new(0x123);
+    prefetch_t0(&raw const *row);
+    assert_eq!(row.blk, 0x123);
+}
+
+#[test]
 fn aligned_and_unaligned_records_live_in_the_index_and_the_loose_map() {
     let m = SlotMap::new();
     let (a, b) = (slot(0x5000, 71, 0), slot(0x6000, 72, 1));
@@ -635,7 +691,7 @@ fn claim_all_returns_named_and_recent_before_behind() {
 fn rescan_clears_lost_destinations_after_table_loss() {
     let m = SlotMap::new();
     m.image_born_impl(0x7001);
-    m.table_copied_impl(&[], 1_199, 100, 0, &[]);
+    m.table_copied_impl(&[], &[], 1_199, 100, 0, &[]);
     assert!(!m.sure());
     assert_eq!(m.claim_all_impl(&[0x7001], 1, 1), Verdict::Unsure);
 
@@ -734,7 +790,7 @@ fn a_drain_rereads_the_slots_we_wrote_and_late_records() {
     drained(&m, &[(base, t2)], 3, prev);
     let before = m.named_of_impl(&[0x9901, 0x9902]);
     assert_eq!(before, vec![(1, false, Some(0)), (2, false, Some(1))]);
-    m.table_copied_impl(&[(base, t1)], 0, 4, prev, &[base]);
+    m.table_copied_impl(&[(base, t1)], &[], 0, 4, prev, &[base]);
     assert_eq!(m.named_of_impl(&[0x9901, 0x9902]), before, "a late record cannot replace a newer one");
     forget(&[id1, id2]);
 }
@@ -948,7 +1004,7 @@ fn rescan_repairs_a_lost_slot_and_marks_only_it_raced() {
     let ep = begin_table_drain();
 
     mem[7] = AlignedSlot(tsharp);
-    m.table_copied_impl(&[], 42, 10, 0, &[]);
+    m.table_copied_impl(&[], &[], 42, 10, 0, &[]);
     assert!(m.rescan_impl());
     assert_eq!(m.named_of_impl(&[0x8101]), vec![(1, false, Some(0))]);
     let at = base + 7 * SLOT;
@@ -956,7 +1012,7 @@ fn rescan_repairs_a_lost_slot_and_marks_only_it_raced() {
     assert_eq!(raced, slot_bit(at), "only the repaired slot is marked");
 
     mem[7] = AlignedSlot([0u32; 8]);
-    m.table_copied_impl(&[], 1, 11, 0, &[]);
+    m.table_copied_impl(&[], &[], 1, 11, 0, &[]);
     assert!(m.rescan_impl());
     assert_eq!(m.named_of_impl(&[0x8101]), vec![(0, false, None)]);
     forget(&[id]);
@@ -1174,7 +1230,7 @@ fn lock_free_non_image_writes_race_cleanly_with_drains_and_rewrites() {
             let ep = begin_table_drain();
             go.store(round, Ordering::Release);
             seq += 1;
-            m.table_copied_impl(&[(at, words)], 0, seq, prev, &[]);
+            m.table_copied_impl(&[(at, words)], &[], 0, seq, prev, &[]);
             prev = ep;
             while done.load(Ordering::Acquire) != round && !stop.load(Ordering::Acquire) {
                 std::hint::spin_loop();
@@ -1334,7 +1390,7 @@ fn fast_spill_ring_overflow_and_shard_view_count_stay_exact() {
     // Stale table copy for the 319th slot (written past FAST_SPILL_CAP = 256) must be reread
     // and see VSHARP rather than installing `born`.
     let last_at = base + 319 * SLOT;
-    let rereads = m.table_copied_impl(&[(last_at, t_born)], 0, 1, ep_before, &[]);
+    let rereads = m.table_copied_impl(&[(last_at, t_born)], &[], 0, 1, ep_before, &[]);
     assert_eq!(rereads, 1);
     assert_eq!(slots_for(&m, born), 0);
     assert_eq!(m.lock_slot(m.slot_shard(last_at)).get(last_at), None);
@@ -1409,7 +1465,7 @@ fn drain_rechecks_missing_block_published_before_shard_lock() {
             }));
         });
         unsafe { (slot_a as *mut Tsharp).write_volatile(t_a) };
-        let rereads = m.table_copied_impl(&[(slot_a, t_a)], 0, 1, ep1, &[]);
+        let rereads = m.table_copied_impl(&[(slot_a, t_a)], &[], 0, 1, ep1, &[]);
         assert_eq!(rereads, 0);
     }
     assert!(fired.load(Ordering::Acquire), "hook must have fired before lock_slot");
@@ -1462,7 +1518,7 @@ fn drain_rechecks_missing_block_published_before_shard_lock() {
             }));
         });
         unsafe { (slot_a as *mut Tsharp).write_volatile(t_a) };
-        let rereads = m2.table_copied_impl(&[(slot_a, t_a)], 0, 1, ep2, &[]);
+        let rereads = m2.table_copied_impl(&[(slot_a, t_a)], &[], 0, 1, ep2, &[]);
         assert_eq!(rereads, 1);
     }
     assert!(fired2.load(Ordering::Acquire));
@@ -1471,4 +1527,142 @@ fn drain_rechecks_missing_block_published_before_shard_lock() {
     assert_eq!(slots_for(&m2, img_a), 0);
 
     forget(&[img_a, img_b]);
+}
+
+#[test]
+fn plain_fast_path_matches_full_copies_path_slot_for_slot() {
+    let img_a = handle_image(HANDLE_IMAGE | 0x1260_9901);
+    let img_b = handle_image(HANDLE_IMAGE | 0x1260_9902);
+    let t_a = [0x4e06_9901, 0x4e06_1901, 0x4e06_2901, 0x9000_0041, 1, 2, 3, 4];
+    let t_b = [0x4e06_9902, 0x4e06_1902, 0x4e06_2902, 0x9000_0041, 1, 2, 3, 4];
+    view_written(&t_a, 0x99_0000, 0, img_a);
+    view_written(&t_b, 0x9a_0000, 0, img_b);
+
+    let run = |split_plain: bool| {
+        let m = SlotMap::new();
+        let mut mem = vec![AlignedSlot([0; 8]); 128];
+        let (base, first) = block_aligned(&mut mem);
+        heap(&m, base, 64 * SLOT);
+
+        // Pre-populate slots 0 (will be cleared by plain), 1 (kept), 2 (conflict: image + plain in same batch).
+        mem[first] = AlignedSlot(t_a);
+        mem[first + 1] = AlignedSlot(t_a);
+        mem[first + 2] = AlignedSlot(t_a);
+        let ep0 = begin_table_drain();
+        let init = [
+            (base, t_a),
+            (base + SLOT, t_a),
+            (base + 2 * SLOT, t_a),
+        ];
+        assert_eq!(m.table_copied_impl(&init, &[], 0, 1, ep0, &[]), 0);
+        assert_eq!(holders(&m, img_a).len(), 3, "the images are held before the batch");
+
+        // Final descriptor memory state for the batch (used when slot 2 triggers retry/reread).
+        mem[first] = AlignedSlot(VSHARP);
+        mem[first + 2] = AlignedSlot(t_b);
+        mem[first + 3] = AlignedSlot(VSHARP);
+        mem[first + 4] = AlignedSlot(t_b);
+
+        let ep1 = begin_table_drain();
+        let all_copies = [
+            (base, VSHARP),               // plain overwrites existing image img_a
+            (base + 2 * SLOT, VSHARP),    // conflict with image below on same slot -> retry/reread
+            (base + 2 * SLOT, t_b),       // image on slot 2
+            (base + 3 * SLOT, VSHARP),    // plain on empty slot
+            (base + 4 * SLOT, t_b),       // new image on empty slot
+        ];
+        let rereads = if split_plain {
+            let images: Vec<(u64, Tsharp)> = all_copies
+                .iter()
+                .copied()
+                .filter(|(_, w)| (w[3] >> 31) != 0)
+                .collect();
+            let plain: Vec<u64> = all_copies
+                .iter()
+                .filter(|(_, w)| (w[3] >> 31) == 0)
+                .map(|&(at, _)| at)
+                .collect();
+            m.table_copied_impl(&images, &plain, 0, 2, ep1, &[])
+        } else {
+            m.table_copied_impl(&all_copies, &[], 0, 2, ep1, &[])
+        };
+
+        let blk = slot_block(base);
+        let named = m.blocks.named(blk);
+        let slots: Vec<Option<Slot>> = (0..8)
+            .map(|i| m.lock_slot(m.slot_shard(base + i * SLOT)).get(base + i * SLOT))
+            .collect();
+        let holders_a: Vec<u64> = holders(&m, img_a).into_iter().map(|at| at - base).collect();
+        let holders_b: Vec<u64> = holders(&m, img_b).into_iter().map(|at| at - base).collect();
+        (rereads, named, slots, holders_a, holders_b)
+    };
+
+    let old = run(false);
+    let new = run(true);
+    assert_eq!(new, old, "plain fast-path must produce identical SlotMap state");
+    assert_eq!(new.0, 1, "slot 2 image+plain conflict must trigger 1 reread");
+    assert_eq!(new.3, vec![SLOT]);
+    assert_eq!(new.4, vec![2 * SLOT, 4 * SLOT]);
+
+    forget(&[img_a, img_b]);
+}
+
+#[test]
+fn view_gens_invalidates_replaced_forgotten_and_new_views_without_flushing_other_shards() {
+    use crate::d3d12x::release_slots::{half, view_hash, view_shard_of};
+
+    let img_a1 = handle_image(HANDLE_IMAGE | 0x1260_a101);
+    let img_a2 = handle_image(HANDLE_IMAGE | 0x1260_a102);
+    let img_b = handle_image(HANDLE_IMAGE | 0x1260_a103);
+    let img_c = handle_image(HANDLE_IMAGE | 0x1260_a104);
+
+    let t_a: Tsharp = [0x5101_0001, 0x5101_1001, 0x5101_2001, 0x9000_0041, 1, 2, 3, 4];
+    let shard_a = view_shard_of(view_hash(&half(&t_a)));
+    let t_b: Tsharp = (2u32..512)
+        .map(|k| [0x5102_0000 + k, 0x5102_1000 + k, 0x5102_2000 + k, 0x9000_0041, 1, 2, 3, 4])
+        .find(|w| view_shard_of(view_hash(&half(w))) != shard_a)
+        .expect("a second T# in a different view shard");
+    let shard_b = view_shard_of(view_hash(&half(&t_b)));
+    let t_c: Tsharp = [0x5103_0001, 0x5103_1001, 0x5103_2001, 0x9000_0041, 5, 6, 7, 8];
+
+    view_written(&t_a, 0xa1_0000, 0, img_a1);
+    view_written(&t_b, 0xa2_0000, 0, img_b);
+
+    let mut cache = ResolveCache::default();
+    cache.per_shard = true;
+    cache.sync();
+
+    assert_eq!(cache.lookup(&t_a, || false).map(|s| s.image), Some(img_a1));
+    assert_eq!(cache.lookup(&t_b, || false).map(|s| s.image), Some(img_b));
+    assert_eq!(cache.lookup(&t_c, || false), None, "t_c not yet published");
+    let b_known_before = cache.shard_gens.known[shard_b];
+
+    // 1) Overwriting t_a in shard_a must invalidate t_a (must not return stale img_a1)
+    //    without bumping shard_b's known generation.
+    view_written(&t_a, 0xa1_1000, 0, img_a2);
+    cache.sync();
+    assert_eq!(
+        cache.lookup(&t_a, || false).map(|s| s.image),
+        Some(img_a2),
+        "replaced view must not serve stale img_a1"
+    );
+    assert_eq!(cache.shard_gens.known[shard_b], b_known_before, "unrelated shard stayed valid");
+    assert_eq!(cache.lookup(&t_b, || false).map(|s| s.image), Some(img_b));
+
+    // 2) Forgetting img_a2 must invalidate t_a (must not return stale img_a2).
+    forget(&[img_a2]);
+    cache.sync();
+    assert_eq!(cache.lookup(&t_a, || false), None, "forgotten view must not be served stale");
+    assert_eq!(cache.lookup(&t_b, || false).map(|s| s.image), Some(img_b));
+
+    // 3) Publishing t_c must invalidate the cached None for t_c.
+    view_written(&t_c, 0xa3_0000, 0, img_c);
+    cache.sync();
+    assert_eq!(
+        cache.lookup(&t_c, || false).map(|s| s.image),
+        Some(img_c),
+        "newly published view must not stay cached as None"
+    );
+
+    forget(&[img_a1, img_b, img_c]);
 }

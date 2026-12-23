@@ -512,7 +512,8 @@ fn code_spill() -> Option<&'static CodeSpill> {
 }
 
 fn spill_code(bytes: &[u8]) -> Option<CodeData> {
-    if bytes.len() <= 128 {
+    // Held shaders stay packed in memory: the caller packs what is not spilled.
+    if bytes.len() <= 128 || super::object_store::held::limit() != 0 {
         return None;
     }
     let start = pengvin_probe::ON.then(std::time::Instant::now);

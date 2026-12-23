@@ -485,6 +485,7 @@ pub(crate) struct ThreadObj {
     description: Mutex<String>,
     pub(crate) waitable: Arc<WaitableObject>,
     startup_ready: AtomicU32,
+    start: std::sync::OnceLock<(usize, usize)>,
     pub(crate) apc: crate::apc::ApcQueue,
 }
 
@@ -502,6 +503,7 @@ impl ThreadObj {
             description: Mutex::new(String::new()),
             waitable: Arc::new(WaitableObject::thread()),
             startup_ready: AtomicU32::new(0),
+            start: std::sync::OnceLock::new(),
             apc: crate::apc::ApcQueue::new(),
         }
     }
@@ -808,6 +810,7 @@ unsafe fn create_thread_with(
         let handle =
             insert_handle(HandleEntry::Thread(Arc::clone(&obj))).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
         let param_raw = lpParameter as usize;
+        let _ = obj.start.set((start_fn as usize, param_raw));
         let affinity_mask = start_attrs.affinity_mask;
         let child_obj = Arc::clone(&obj);
         let spawned = pengvin_linux::thread::spawn(TITLE, "title thread", stack, move || {
@@ -997,6 +1000,11 @@ pub struct PROCESSOR_NUMBER {
     pub Group: u16,
     pub Number: u8,
     pub Reserved: u8,
+}
+
+/// The title's own start routine and parameter of a thread it created.
+pub fn start_of(hThread: HANDLE) -> Option<(usize, usize)> {
+    live_thread_obj(hThread)?.start.get().copied()
 }
 
 pub fn linux_tid(hThread: HANDLE) -> Option<libc::pid_t> {

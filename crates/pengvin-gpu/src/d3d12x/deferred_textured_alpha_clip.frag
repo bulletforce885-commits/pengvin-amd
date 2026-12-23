@@ -49,6 +49,8 @@ const uint SCALAR = 0x80009u;
 // host samplers, but the literal max LOD and filter fields need conversion.
 #ifdef PENGVIN_GFX12
 const uint shadowLod = 0x01800000u, shadowFilter = 0x08500000u;
+#elif defined(PENGVIN_GFX11)
+const uint shadowLod = 0x00c00000u, shadowFilter = 0x08500000u;
 #else
 const uint shadowLod = 0x00c00000u, shadowFilter = 0x18500000u;
 #endif
@@ -69,7 +71,7 @@ TSharp toTSharp(TSharpPair p) {
 }
 
 uvec4 fixVSharp(uvec4 d) {
-#ifdef PENGVIN_GFX12
+#if defined(PENGVIN_GFX12) || defined(PENGVIN_GFX11)
     const uint raw32 = 0x30016facu;
 #else
     const uint raw32 = 0x31016facu;

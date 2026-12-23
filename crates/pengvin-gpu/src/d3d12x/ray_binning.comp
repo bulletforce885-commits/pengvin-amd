@@ -479,7 +479,11 @@ bool runPrimaryWalk(
     if (!tlasCanTrace(va)) {
         return false;
     }
+#ifdef RAY_BINNING_GFX11
+    rayQueryInitializeEXT(rq, accelerationStructureEXT(va), 16u | 0x200u, mask, ray_origin, 0.0, ray_dir, tmax);
+#else
     rayQueryInitializeEXT(rq, accelerationStructureEXT(va), 16u, mask, ray_origin, 0.0, ray_dir, tmax);
+#endif
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             uint inst_custom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -1092,7 +1096,11 @@ void main() {
                         uint64_t vis_va = tlasAddress(0xe0u);
                         if (tlasCanTrace(vis_va)) {
                             float near_nonopaque = 10000.0;
+#ifdef RAY_BINNING_GFX11
+                            rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), 2u | 0x200u, 0xffu, origin, 0.0, ray_dir, 10000.0);
+#else
                             rayQueryInitializeEXT(rq, accelerationStructureEXT(vis_va), 2u, 0xffu, origin, 0.0, ray_dir, 10000.0);
+#endif
                             while (rayQueryProceedEXT(rq)) {
                                 if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                                     float ct = rayQueryGetIntersectionTEXT(rq, false);

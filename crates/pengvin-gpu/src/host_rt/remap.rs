@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use crate::fast_hash::FastMap;
 use std::sync::Arc;
 
 use crate::d3d12x::sync;
@@ -384,7 +385,7 @@ impl<S: Structure> FillCache<S> {
 pub(crate) struct Ledger<S, T> {
     pending: Vec<Entry<T>>,
     left: BTreeMap<u64, S>,
-    recorded: HashMap<VkCommandBuffer, Recording<S, T>>,
+    recorded: FastMap<VkCommandBuffer, Recording<S, T>>,
     unplaced: u64,
     dead: Vec<S>,
     read: Vec<Tail>,
@@ -397,7 +398,7 @@ impl<S, T> Default for Ledger<S, T> {
         Self {
             pending: Vec::new(),
             left: BTreeMap::new(),
-            recorded: HashMap::new(),
+            recorded: FastMap::default(),
             unplaced: 0,
             dead: Vec::new(),
             read: Vec::new(),
@@ -765,8 +766,8 @@ mod tests {
 
     #[derive(Default)]
     struct Done {
-        turns: HashMap<VkCommandBuffer, u64>,
-        lanes: HashMap<usize, u64>,
+        turns: FastMap<VkCommandBuffer, u64>,
+        lanes: FastMap<usize, u64>,
         micros: u64,
     }
 

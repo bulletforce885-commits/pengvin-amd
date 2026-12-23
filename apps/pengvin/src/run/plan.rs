@@ -435,7 +435,9 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
     } else {
         TITLE_TUNABLES
     };
-    set("GLIBC_TUNABLES", tunables);
+    // PENGVIN_TITLE_TUNABLES replaces the title's tunables, for measuring allocator settings.
+    let custom = std::env::var("PENGVIN_TITLE_TUNABLES").ok().filter(|_| title && !mods);
+    set("GLIBC_TUNABLES", custom.as_deref().unwrap_or(tunables));
     set("PULSE_PROP_OVERRIDE", "application.name=PengVIn");
     if title && settings.display.hud {
         set("MANGOHUD", "1");

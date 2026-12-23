@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
 use pengvin_linux::sys::process_barrier;
@@ -92,6 +92,8 @@ const SITES: [Site; 6] = [
 ];
 
 const LANE_RECORDS: usize = 1 << 16;
+const MIN_RING_WORDS: usize = 1 << 13;
+const MAX_RING_WORDS: usize = LANE_RECORDS;
 const LANE_MASK: usize = LANE_RECORDS - 1;
 const DESTINATIONS: usize = LANE_RECORDS * 2;
 const DEST_MASK: usize = DESTINATIONS - 1;
@@ -106,16 +108,42 @@ const LANE_DESTINATION: usize = 56;
 const LANE_LINE: usize = 64;
 const LANE_DSTS: usize = LANE_LINE;
 const LANE_WORDS: usize = LANE_DSTS + 8 * DESTINATIONS;
-const LANE_BYTES: usize = (LANE_WORDS + 32 * LANE_RECORDS).next_multiple_of(4096);
+
+const fn lane_bytes_for(words: usize) -> usize {
+    (LANE_WORDS + 32 * words).next_multiple_of(4096)
+}
+
+const LANE_BYTES: usize = lane_bytes_for(LANE_RECORDS);
 const MAX_LANES: usize = 1024;
 const SHARED_LANE: usize = 0;
+const BATCHED: u64 = 1;
+const BATCH_SPINS: u32 = 1 << 14;
 pub(crate) const TEB_LANE: usize = 0x1ff8;
 const DRAIN_CHUNK: u64 = 1024;
 const INITIAL_CAP: usize = 16_384;
 
 const _: () = assert!(LANE_WORDS.is_multiple_of(32) && 4096usize.is_multiple_of(LANE_LINE));
 const _: () = assert!(4096 - LANE_LINE + LANE_WORDS + 32 * LANE_RECORDS <= LANE_BYTES);
+const _: () = assert!(4096 - LANE_LINE + LANE_WORDS + 32 * MIN_RING_WORDS <= lane_bytes_for(MIN_RING_WORDS));
 const _: () = assert!(TEB_LANE + 8 <= 0x2000 && LANE_DESTINATION + 8 <= LANE_DSTS);
+
+/// `PENGVIN_RING_WORDS=<n>` (power of 2 in `8192..=65536`; default `65536`): shrinks only the
+/// 32-byte word ring per lane while keeping `DESTINATIONS` at 128 Ki so `recover` still works.
+fn parse_ring_words(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| (MIN_RING_WORDS..=MAX_RING_WORDS).contains(&n) && n.is_power_of_two())
+        .unwrap_or(LANE_RECORDS)
+}
+
+static RING_WORDS: LazyLock<usize> = LazyLock::new(|| {
+    let raw = std::env::var("PENGVIN_RING_WORDS").ok();
+    parse_ring_words(raw.as_deref())
+});
+
+#[inline(always)]
+fn ring_words() -> usize {
+    *RING_WORDS
+}
 
 fn store_len(site: &Site) -> usize {
     if site.bytes[site.store] == 0xc5 { 5 } else { 6 }
@@ -205,6 +233,12 @@ impl Code {
 }
 
 fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u8>> {
+    stub_code_with(site, at, stub, shared, ring_words())
+}
+
+fn stub_code_with(site: &Site, at: usize, stub: usize, shared: usize, words: usize) -> Option<Vec<u8>> {
+    debug_assert!(words.is_power_of_two() && (MIN_RING_WORDS..=MAX_RING_WORDS).contains(&words));
+    let words_mask = words - 1;
     if [site.base, site.index].contains(&RSP) || !matches!(site.source, RAX | R10 | RSI) {
         return None;
     }
@@ -249,7 +283,7 @@ fn stub_code(site: &Site, at: usize, stub: usize, shared: usize) -> Option<Vec<u
     c.put(&[0x48, 0x89, 0x8c, 0xc2]);
     c.put_u32(LANE_DSTS)?;
     c.put(&[0x25]);
-    c.put_u32(LANE_MASK)?;
+    c.put_u32(words_mask)?;
     c.put(&[0xc1, 0xe0, 0x05]);
     c.put(&[0xc5, 0xfc, 0x11, 0x84, 0x02]);
     c.put_u32(LANE_WORDS)?;
@@ -335,12 +369,15 @@ impl Drop for SlotGuard {
     }
 }
 
+fn overlaps_page_offset(slot: u64, address: u64) -> bool {
+    let first = slot.wrapping_sub(u64::from(SLOT_LAST));
+    address.wrapping_sub(first) & PAGE_MASK <= u64::from(2 * SLOT_LAST)
+}
+
 fn close_in(lanes: &Lanes, at: u64) -> Option<SlotGuard> {
     if at == 0 || at & PAGE_MASK > PAGE_MASK - u64::from(SLOT_LAST) {
         return None;
     }
-    let first = at.wrapping_sub(u64::from(SLOT_LAST));
-    let overlaps_page_offset = |address: u64| address.wrapping_sub(first) & PAGE_MASK <= u64::from(2 * SLOT_LAST);
     let gate = SlotGuard { batches: rewrite_order() };
     if *ASYMMETRIC && !COPY_GATE.fenced.load(Ordering::Relaxed) {
         COPY_GATE.fenced.store(true, Ordering::Release);
@@ -352,8 +389,17 @@ fn close_in(lanes: &Lanes, at: u64) -> Option<SlotGuard> {
     COPY_GATE.slot.store(at, Ordering::SeqCst);
     for l in 0..lanes.made() {
         let lane = lanes.lane(l);
-        let dst = field(lane, LANE_DESTINATION).load(Ordering::Acquire);
-        if dst != 0 && (overlaps_page_offset(dst) || overlaps_page_offset(field(lane, LANE_SOURCE).load(Ordering::Relaxed))) {
+        let mut dst = field(lane, LANE_DESTINATION).load(Ordering::Acquire);
+        let mut spins = 0;
+        while dst == BATCHED {
+            spins += 1;
+            if spins > BATCH_SPINS {
+                return None;
+            }
+            std::hint::spin_loop();
+            dst = field(lane, LANE_DESTINATION).load(Ordering::Acquire);
+        }
+        if dst != 0 && (overlaps_page_offset(at, dst) || overlaps_page_offset(at, field(lane, LANE_SOURCE).load(Ordering::Relaxed))) {
             return None;
         }
     }
@@ -365,14 +411,113 @@ pub fn try_rewrite(at: u64, write: &mut dyn FnMut() -> Option<bool>) -> Option<b
     write()
 }
 
+pub struct OwnLane(usize);
+
+#[allow(clippy::missing_safety_doc)]
+impl OwnLane {
+    #[inline]
+    pub unsafe fn get() -> Option<Self> {
+        let lane: usize;
+        unsafe {
+            std::arch::asm!("mov {}, gs:[{}]", out(reg) lane, const TEB_LANE, options(nostack, readonly, preserves_flags));
+        }
+        (lane != 0 && field(lane, LANE_OWNER).load(Ordering::Relaxed) == this_thread()).then_some(Self(lane))
+    }
+
+    #[cfg(test)]
+    fn from_raw(lane: usize) -> Self {
+        Self(lane)
+    }
+
+    #[inline]
+    fn enter(&self, sources: &[usize], slots: &[usize]) {
+        let batch = field(self.0, LANE_DESTINATION);
+        if *ASYMMETRIC {
+            batch.store(BATCHED, Ordering::Relaxed);
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            if !COPY_GATE.fenced.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        self.enter_fenced(sources.as_ptr(), slots.as_ptr(), sources.len().min(slots.len()));
+    }
+
+    #[cold]
+    #[inline(never)]
+    extern "win64" fn enter_fenced(&self, sources: *const usize, slots: *const usize, count: usize) {
+        let [sources, slots] = [sources, slots].map(|at| unsafe { std::slice::from_raw_parts(at, count) });
+        let batch = field(self.0, LANE_DESTINATION);
+        loop {
+            batch.swap(BATCHED, Ordering::SeqCst);
+            let closed = COPY_GATE.slot.load(Ordering::SeqCst);
+            if closed == 0 || !sources.iter().chain(slots).any(|&at| overlaps_page_offset(closed, at as u64)) {
+                return;
+            }
+            batch.store(0, Ordering::Release);
+            while COPY_GATE.slot.load(Ordering::Relaxed) == closed {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn copy(&self, sources: &[usize], slots: &[usize]) {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+
+        let count = sources.len().min(slots.len());
+        let word_mask = ring_words() - 1;
+        self.enter(sources, slots);
+        let claimed = field(self.0, LANE_CLAIMED);
+        claimed.store(claimed.load(Ordering::Relaxed) + count as u64, Ordering::Relaxed);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let published = field(self.0, LANE_PUBLISHED);
+        let first = published.load(Ordering::Relaxed);
+        for (i, (&source, &slot)) in sources.iter().zip(slots).enumerate() {
+            let index = first as usize + i;
+            field(self.0, LANE_DSTS + 8 * (index & DEST_MASK)).store(slot as u64, Ordering::Relaxed);
+            unsafe {
+                let words = _mm256_loadu_si256(source as *const __m256i);
+                _mm256_storeu_si256(slot as *mut __m256i, words);
+                _mm256_storeu_si256((self.0 + LANE_WORDS + 32 * (index & word_mask)) as *mut __m256i, words);
+            }
+        }
+        published.store(first + count as u64, Ordering::Release);
+        field(self.0, LANE_DESTINATION).store(0, Ordering::Release);
+    }
+}
+
 pub type CompactCopy = (u64, [u32; 8]);
 
-pub type CompactSink = fn(&[CompactCopy], u64, u64, u64, &[u64]);
+pub type CompactSink = fn(&[CompactCopy], &[u64], u64, u64, u64, &[u64]);
+
+/// `PENGVIN_TABLE_LANES=1` (off by default): splits non-image descriptor copies (`words[3] >> 31 == 0`)
+/// into a separate `plain` slice during drain so `slot_map` updates their bitmasks without passing them
+/// through the T# resolve cache.
+static TABLE_LANES: LazyLock<bool> = LazyLock::new(|| {
+    let on = std::env::var_os("PENGVIN_TABLE_LANES").is_some_and(|v| v == "1");
+    if on {
+        tracing::info!("table copies: plain descriptors split from image copies (PENGVIN_TABLE_LANES=1)");
+    }
+    on
+});
+
+static PLAIN_BY_SIGN: OnceLock<fn() -> bool> = OnceLock::new();
+
+pub fn set_plain_by_sign(sure: fn() -> bool) {
+    let _ = PLAIN_BY_SIGN.set(sure);
+}
+
+fn plain_by_sign() -> bool {
+    *TABLE_LANES && PLAIN_BY_SIGN.get().is_some_and(|sure| sure())
+}
 
 pub(crate) struct Lanes {
     at: [AtomicUsize; MAX_LANES],
     made: AtomicUsize,
     free: pengvin_probe::Mutex<Vec<usize>>,
+    /// Explicit word-ring capacity for tests; `0` uses the process-wide `ring_words()`.
+    words: usize,
 }
 
 static LANES: Lanes = Lanes::new();
@@ -386,10 +531,10 @@ fn lane_offset(index: usize) -> usize {
     index * LANE_LINE % 4096
 }
 
-fn map_lane(index: usize) -> Option<usize> {
+fn map_lane(index: usize, bytes: usize) -> Option<usize> {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
     let at = unsafe {
-        libc::mmap(std::ptr::null_mut(), LANE_BYTES, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0)
+        libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0)
     };
     (at != libc::MAP_FAILED).then(|| at as usize + lane_offset(index))
 }
@@ -406,7 +551,23 @@ impl Lanes {
             at: [const { AtomicUsize::new(0) }; MAX_LANES],
             made: AtomicUsize::new(0),
             free: pengvin_probe::Mutex::new(Vec::new()),
+            words: 0,
         }
+    }
+
+    #[cfg(test)]
+    const fn with_words(words: usize) -> Self {
+        Self {
+            at: [const { AtomicUsize::new(0) }; MAX_LANES],
+            made: AtomicUsize::new(0),
+            free: pengvin_probe::Mutex::new(Vec::new()),
+            words,
+        }
+    }
+
+    #[inline(always)]
+    fn words(&self) -> usize {
+        if self.words == 0 { ring_words() } else { self.words }
     }
 
     #[inline]
@@ -420,7 +581,7 @@ impl Lanes {
     }
 
     fn make(&self, index: usize) -> Option<usize> {
-        let lane = map_lane(index)?;
+        let lane = map_lane(index, lane_bytes_for(self.words()))?;
         field(lane, LANE_INDEX).store(index as u64, Ordering::Relaxed);
         if index == SHARED_LANE {
             field(lane, LANE_SHARED).store(1, Ordering::Relaxed);
@@ -483,9 +644,10 @@ impl Lanes {
 
 impl Drop for Lanes {
     fn drop(&mut self) {
+        let bytes = lane_bytes_for(self.words());
         for l in 0..self.made() {
             let base = self.lane(l) - lane_offset(l);
-            unsafe { libc::munmap(base as *mut libc::c_void, LANE_BYTES) };
+            unsafe { libc::munmap(base as *mut libc::c_void, bytes) };
         }
     }
 }
@@ -513,6 +675,8 @@ pub unsafe fn watch(
 ) -> Result<bool, &'static str> {
     use crate::frame_rate::Patched;
 
+    // Fix `PENGVIN_RING_WORDS` once before any lane is mapped or stub emitted.
+    let words = ring_words();
     let Some(shared) = LANES.shared() else {
         return Err("Not enough memory to track texture changes.");
     };
@@ -529,7 +693,9 @@ pub unsafe fn watch(
             found
         } else {
             match unsafe {
-                pengvin_loader::near::emit_near_stub("a table write noted", at, |stub| stub_code(site, at, stub, shared))
+                pengvin_loader::near::emit_near_stub("a table write noted", at, |stub| {
+                    stub_code_with(site, at, stub, shared, words)
+                })
             } {
                 None => Patched::Failed("no stub within reach"),
                 Some(jump) => {
@@ -558,6 +724,7 @@ pub unsafe fn watch(
     tracing::info!(
         hooked,
         of = SITES.len(),
+        ring_words = words,
         "table copies: the title's table writers hand what they copy to the slot map"
     );
     if hooked != SITES.len() {
@@ -589,9 +756,114 @@ pub unsafe fn watch(
 }
 
 static WORKER_PIN: AtomicUsize = AtomicUsize::new(0);
+static FRAMES_BEGUN: AtomicUsize = AtomicUsize::new(0);
+static QUEUE_STATS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("PENGVIN_QUEUE_STATS").is_some_and(|v| v == "1"));
 
 pub fn set_worker_pin(pin: fn()) {
     WORKER_PIN.store(pin as usize, Ordering::Relaxed);
+}
+
+pub fn set_frames_begun(f: fn() -> u64) {
+    FRAMES_BEGUN.store(f as usize, Ordering::Relaxed);
+}
+
+fn frames_begun() -> u64 {
+    let f = FRAMES_BEGUN.load(Ordering::Relaxed);
+    if f != 0 {
+        // SAFETY: only `set_frames_begun` stores here, and only a `fn() -> u64`.
+        let f = unsafe { std::mem::transmute::<usize, fn() -> u64>(f) };
+        f()
+    } else {
+        0
+    }
+}
+
+struct SlackWindow {
+    since: std::time::Instant,
+    frames_start: u64,
+    records_total: u64,
+    max_lag: u64,
+    max_lag_lane: usize,
+    lane_max_lag: Box<[u64; MAX_LANES]>,
+    over_8k: u64,
+    over_16k: u64,
+    drains: u64,
+}
+
+impl SlackWindow {
+    fn new(now: std::time::Instant, frames_start: u64) -> Self {
+        Self {
+            since: now,
+            frames_start,
+            records_total: 0,
+            max_lag: 0,
+            max_lag_lane: 0,
+            lane_max_lag: Box::new([0; MAX_LANES]),
+            over_8k: 0,
+            over_16k: 0,
+            drains: 0,
+        }
+    }
+
+    fn note_lane(&mut self, lane: usize, lag: u64) {
+        self.records_total += lag;
+        if lag > self.lane_max_lag[lane] {
+            self.lane_max_lag[lane] = lag;
+        }
+        if lag > self.max_lag {
+            self.max_lag = lag;
+            self.max_lag_lane = lane;
+        }
+        if lag > 8_192 {
+            self.over_8k += 1;
+        }
+        if lag > 16_384 {
+            self.over_16k += 1;
+        }
+    }
+
+    fn maybe_log(&mut self, now: std::time::Instant, now_frames: u64, made: usize, ring_words: usize) {
+        self.drains += 1;
+        if now.duration_since(self.since) < std::time::Duration::from_secs(5) {
+            return;
+        }
+        let frames = now_frames.saturating_sub(self.frames_start).max(1);
+        let mut lanes: Vec<(usize, u64)> = self.lane_max_lag[..made]
+            .iter()
+            .enumerate()
+            .filter_map(|(l, &m)| (m > 0).then_some((l, m)))
+            .collect();
+        lanes.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        lanes.truncate(5);
+        let top_lanes = lanes
+            .iter()
+            .map(|(l, m)| format!("L{l}={m}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracing::info!(
+            frames,
+            ring_words,
+            records = self.records_total,
+            records_per_frame = format_args!("{:.1}", self.records_total as f64 / frames as f64),
+            max_lag = self.max_lag,
+            max_lag_lane = self.max_lag_lane,
+            over_8k = self.over_8k,
+            over_16k = self.over_16k,
+            top_lanes = %top_lanes,
+            drains = self.drains,
+            "table copies: queue_stats"
+        );
+        self.since = now;
+        self.frames_start = now_frames;
+        self.records_total = 0;
+        self.max_lag = 0;
+        self.max_lag_lane = 0;
+        self.lane_max_lag[..made].fill(0);
+        self.over_8k = 0;
+        self.over_16k = 0;
+        self.drains = 0;
+    }
 }
 
 fn pin_worker() {
@@ -603,6 +875,16 @@ fn pin_worker() {
     }
 }
 
+/// How often one drain reads the lanes again at most.
+const LATE_TRIES: u32 = 3;
+
+/// `PENGVIN_DRAIN_LATE=<records>` (off by default): a drain that finds more than this many records
+/// claimed since it read what was published reads both again, rather than leave them to the next
+/// drain as stragglers, each read back from the title's slow table memory.
+fn most_late() -> u64 {
+    std::env::var("PENGVIN_DRAIN_LATE").ok().and_then(|v| v.parse().ok()).filter(|n| *n != 0).unwrap_or(u64::MAX)
+}
+
 struct CompactDrain<'a> {
     lanes: &'a Lanes,
     advanced: Box<[(usize, u64); MAX_LANES]>,
@@ -612,11 +894,18 @@ struct CompactDrain<'a> {
     prev_claimed: Box<[u64; MAX_LANES]>,
     claimed: Box<[u64; MAX_LANES]>,
     taken: Box<[u64; MAX_LANES]>,
+    /// Each lane's `published` as this drain read it.
+    seen: Box<[u64; MAX_LANES]>,
+    /// More records than this claimed between the two readings are read for again ([`most_late`]).
+    most_late: u64,
     sink: CompactSink,
     begin_epoch: fn() -> u64,
     records: Vec<CompactCopy>,
+    plain: Vec<u64>,
     stragglers: Vec<u64>,
     prev_epoch: u64,
+    split_plain: Option<bool>,
+    slack: Option<SlackWindow>,
 }
 
 struct Drained {
@@ -657,8 +946,8 @@ fn record_dst(lane: usize, index: u64) -> u64 {
 }
 
 #[inline]
-fn record_words(lane: usize, index: u64) -> [u32; 8] {
-    let k = index as usize & LANE_MASK;
+fn record_words(lane: usize, index: u64, mask: usize) -> [u32; 8] {
+    let k = index as usize & mask;
     unsafe { ((lane + LANE_WORDS + 32 * k) as *const [u32; 8]).read_volatile() }
 }
 
@@ -715,7 +1004,7 @@ fn scan_lanes_for_pool(
 }
 
 fn recover(lane: usize, from: u64, to: u64, reread: &mut Vec<u64>) -> u64 {
-    if to - from <= LANE_RECORDS as u64 {
+    if to - from <= DESTINATIONS as u64 {
         let start = reread.len();
         reread.extend((from..to).map(|i| record_dst(lane, i)));
         if first_whole(lane, from, DESTINATIONS) == from {
@@ -734,12 +1023,34 @@ impl<'a> CompactDrain<'a> {
             prev_claimed: Box::new([0; MAX_LANES]),
             claimed: Box::new([0; MAX_LANES]),
             taken: Box::new([0; MAX_LANES]),
+            seen: Box::new([0; MAX_LANES]),
+            most_late: most_late(),
             sink,
             begin_epoch,
             records: Vec::with_capacity(INITIAL_CAP),
+            plain: Vec::with_capacity(INITIAL_CAP),
             stragglers: Vec::new(),
             prev_epoch: 0,
+            split_plain: None,
+            slack: (*QUEUE_STATS).then(|| SlackWindow::new(std::time::Instant::now(), frames_begun())),
         }
+    }
+
+    fn part(&mut self, start: usize, bare: usize) {
+        let taken = self.records.len() - start;
+        self.plain.resize(bare + taken, 0);
+        let (records, plain) = (&mut self.records[start..], &mut self.plain[bare..]);
+        let (mut images, mut others) = (0, 0);
+        for i in 0..taken {
+            let record = records[i];
+            let image = (record.1[3] >> 31) as usize;
+            plain[others] = record.0;
+            records[images] = record;
+            others += 1 - image;
+            images += image;
+        }
+        self.records.truncate(start + images);
+        self.plain.truncate(bare + others);
     }
 
     fn drain_batch(&mut self) -> Drained {
@@ -748,13 +1059,40 @@ impl<'a> CompactDrain<'a> {
 
     // `before_count` runs before each lane's counter is read, so a test can place a writer between two reads.
     fn drain_batch_observed(&mut self, mut before_count: impl FnMut(usize)) -> Drained {
-        let epoch = (self.begin_epoch)();
-        let made = self.lanes.made();
+        let mut tries = 0;
+        let (epoch, pending, made) = loop {
+            let epoch = (self.begin_epoch)();
+            let made = self.lanes.made();
+            for l in 0..made {
+                before_count(l);
+                self.seen[l] = field(self.lanes.lane(l), LANE_PUBLISHED).load(Ordering::SeqCst);
+            }
+            // Claims read once all lanes were: a record claimed below this second reading may predate one this drain takes, so the next drain hands it over as a straggler.
+            let read = made;
+            let made = self.lanes.made();
+            let mut pending = false;
+            let mut late = 0;
+            for l in 0..made {
+                self.claimed[l] = field(self.lanes.lane(l), LANE_CLAIMED).load(Ordering::SeqCst);
+                let seen = if l < read { self.seen[l] } else { self.taken[l] };
+                pending |= self.claimed[l] != seen;
+                late += self.claimed[l].saturating_sub(seen);
+            }
+            // This thread lost its core between the two readings and the title went on copying: all
+            // of it would be stragglers. Nothing is taken yet, so both are read again.
+            if late > self.most_late && tries < LATE_TRIES {
+                tries += 1;
+                continue;
+            }
+            for l in read..made {
+                self.seen[l] = self.taken[l];
+            }
+            break (epoch, pending, made);
+        };
         let mut advanced = 0;
         let mut total = 0;
         for l in 0..made {
-            before_count(l);
-            let taken = field(self.lanes.lane(l), LANE_PUBLISHED).load(Ordering::SeqCst);
+            let taken = self.seen[l].max(self.taken[l]);
             total += taken;
             if taken != self.taken[l] {
                 self.advanced[advanced] = (l, self.taken[l]);
@@ -762,20 +1100,21 @@ impl<'a> CompactDrain<'a> {
                 self.taken[l] = taken;
             }
         }
-        // Claims read once all lanes were: a record claimed below this second reading may predate one this drain takes, so the next drain hands it over as a straggler.
-        let made = self.lanes.made();
-        let mut pending = false;
-        for l in 0..made {
-            self.claimed[l] = field(self.lanes.lane(l), LANE_CLAIMED).load(Ordering::SeqCst);
-            pending |= self.claimed[l] != self.taken[l];
-        }
         let mut lost = 0u64;
         let mut unmapped = 0;
-        for &(l, mut next) in &self.advanced[..advanced] {
+        let apart = self.split_plain.unwrap_or_else(plain_by_sign);
+        let words = self.lanes.words();
+        let words_mask = words - 1;
+        for k in 0..advanced {
+            let (l, mut next) = self.advanced[k];
             let taken = self.taken[l];
             let lane = self.lanes.lane(l);
-            if taken - next > LANE_RECORDS as u64 {
-                let first = taken - LANE_RECORDS as u64;
+            let lag = taken - next;
+            if let Some(slack) = &mut self.slack {
+                slack.note_lane(l, lag);
+            }
+            if lag > words as u64 {
+                let first = taken - words as u64;
                 lost += first - next;
                 unmapped += recover(lane, next, first, &mut self.stragglers);
                 next = first;
@@ -785,9 +1124,9 @@ impl<'a> CompactDrain<'a> {
                 let end = taken.min(next + DRAIN_CHUNK);
                 let start = self.records.len();
                 self.records.extend(
-                    (next..end).map(|i| (record_dst(lane, i), record_words(lane, i))),
+                    (next..end).map(|i| (record_dst(lane, i), record_words(lane, i, words_mask))),
                 );
-                let whole = first_whole(lane, next, LANE_RECORDS);
+                let whole = first_whole(lane, next, words);
                 if whole > next {
                     let gone = (whole.min(end) - next) as usize;
                     self.records.drain(start..start + gone);
@@ -797,8 +1136,14 @@ impl<'a> CompactDrain<'a> {
                 for i in whole..late.min(end) {
                     self.stragglers.push(self.records[start + (i - whole) as usize].0);
                 }
+                if apart {
+                    self.part(start, self.plain.len());
+                }
                 next = end;
             }
+        }
+        if let Some(slack) = &mut self.slack {
+            slack.maybe_log(std::time::Instant::now(), frames_begun(), made, words);
         }
         std::mem::swap(&mut self.prev_claimed, &mut self.claimed);
         Drained { lost, unmapped, next: total, pending, epoch }
@@ -820,14 +1165,15 @@ fn drain_with_guard(mut guard: MutexGuard<'static, Option<Box<CompactDrain<'stat
         return DrainPace::Idle;
     };
     let Drained { lost, unmapped, next, pending, epoch } = d.drain_batch();
-    let count = d.records.len();
+    let count = d.records.len() + d.plain.len();
     if count != 0 || lost != 0 {
-        (d.sink)(&d.records, unmapped, next, d.prev_epoch, &d.stragglers);
+        (d.sink)(&d.records, &d.plain, unmapped, next, d.prev_epoch, &d.stragglers);
         d.records.clear();
+        d.plain.clear();
         d.stragglers.clear();
     }
     d.prev_epoch = if unmapped == 0 { epoch } else { 0 };
-    if lost != 0 || count >= LANE_RECORDS / 4 {
+    if lost != 0 || count >= d.lanes.words() / 4 {
         DrainPace::Immediate
     } else if count != 0 || pending {
         DrainPace::Short
@@ -996,10 +1342,11 @@ mod tests {
 
     fn copier(lanes: &Lanes, site: &Site) -> extern "win64" fn(usize, usize, usize) {
         let shared = lanes.shared().expect("a shared lane");
-        build_trampoline(site, |at, stub| stub_code(site, at, stub, shared))
+        let words = lanes.words();
+        build_trampoline(site, |at, stub| stub_code_with(site, at, stub, shared, words))
     }
 
-    fn noop_compact_sink(_: &[CompactCopy], _: u64, _: u64, _: u64, _: &[u64]) {}
+    fn noop_compact_sink(_: &[CompactCopy], _: &[u64], _: u64, _: u64, _: u64, _: &[u64]) {}
 
     fn noop_begin_epoch() -> u64 {
         1
@@ -1018,6 +1365,89 @@ mod tests {
         unsafe {
             ((lane + LANE_DSTS + 8 * (index as usize & DEST_MASK)) as *mut u64).write_volatile(dst);
             ((lane + LANE_WORDS + 32 * k) as *mut [u32; 8]).write_volatile(words);
+        }
+    }
+
+    #[test]
+    fn slack_window_counts_records_max_lag_and_8k_16k_thresholds() {
+        let mut s = SlackWindow::new(std::time::Instant::now(), 10);
+        s.note_lane(1, 500);
+        s.note_lane(2, 9_000);
+        s.note_lane(1, 20_000);
+        s.note_lane(3, 8_192); // exact boundary: not > 8_192
+
+        assert_eq!(s.records_total, 500 + 9_000 + 20_000 + 8_192);
+        assert_eq!(s.max_lag, 20_000);
+        assert_eq!(s.max_lag_lane, 1);
+        assert_eq!(s.lane_max_lag[1], 20_000);
+        assert_eq!(s.lane_max_lag[2], 9_000);
+        assert_eq!(s.lane_max_lag[3], 8_192);
+        assert_eq!(s.over_8k, 2);
+        assert_eq!(s.over_16k, 1);
+    }
+
+    #[test]
+    fn ring_words_overflow_recovers_all_destinations_without_unmapped() {
+        const SMALL: usize = 16_384;
+        const TOTAL: usize = 40_000;
+        let lanes = Box::new(Lanes::with_words(SMALL));
+        let _thread = TitleThread::enter(&lanes);
+        let call = copier(&lanes, &SITES[0]);
+        let src = [0xA5A5_0001u32; 8];
+        let mut dsts = vec![[0u32; 8]; 64];
+        let base = dsts.as_mut_ptr() as usize;
+        for i in 0..TOTAL {
+            call(base, (i & 63) * 32, &src as *const [u32; 8] as usize);
+        }
+        let mut drain = CompactDrain::new(&lanes, noop_compact_sink, noop_begin_epoch);
+        let drained = drain.drain_batch();
+        let expected_lost = (TOTAL - SMALL) as u64;
+        assert_eq!(drained.lost, expected_lost);
+        assert_eq!(drained.unmapped, 0, "128 Ki DESTINATIONS must recover every lost word record");
+        assert_eq!(drain.stragglers.len(), TOTAL - SMALL);
+        assert_eq!(drain.records.len(), SMALL);
+        for (i, &got_dst) in drain.stragglers.iter().enumerate() {
+            assert_eq!(got_dst, (base + (i & 63) * 32) as u64);
+        }
+    }
+
+    #[test]
+    fn default_ring_words_emits_identical_stub_bytes_and_smaller_changes_only_mask() {
+        assert_eq!(parse_ring_words(None), LANE_RECORDS);
+        assert_eq!(parse_ring_words(Some("65536")), 65_536);
+        assert_eq!(parse_ring_words(Some("16384")), 16_384);
+        assert_eq!(parse_ring_words(Some("8192")), 8_192);
+        assert_eq!(parse_ring_words(Some("4096")), LANE_RECORDS);
+        assert_eq!(parse_ring_words(Some("12000")), LANE_RECORDS);
+        assert_eq!(parse_ring_words(Some("131072")), LANE_RECORDS);
+
+        let at = 0x1000_0000usize;
+        let stub = 0x1000_2000usize;
+        let shared = 0x2000_0000usize;
+        let default_mask = (LANE_MASK as u32).to_le_bytes();
+        let small_mask = ((16_384usize - 1) as u32).to_le_bytes();
+
+        for (num, site) in SITES.iter().enumerate() {
+            let def = stub_code_with(site, at, stub, shared, LANE_RECORDS).unwrap();
+            let cur = stub_code(site, at, stub, shared).unwrap();
+            assert_eq!(def, cur, "site {num}: default stub bytes must match today's stub");
+
+            let small = stub_code_with(site, at, stub, shared, 16_384).unwrap();
+            assert_eq!(def.len(), small.len(), "site {num}: stub length must not change");
+            let diffs: Vec<usize> = def
+                .iter()
+                .zip(small.iter())
+                .enumerate()
+                .filter_map(|(i, (a, b))| (a != b).then_some(i))
+                .collect();
+            assert!(!diffs.is_empty(), "site {num}: smaller ring must patch the words mask");
+            let first = diffs[0];
+            assert!(diffs.last().unwrap() - first < 4, "site {num}: only the 4-byte mask immediate may differ");
+            // Find the 4-byte aligned immediate containing the diff (preceded by opcode 0x25).
+            let imm_at = (first.saturating_sub(3)..=first)
+                .find(|&p| p > 0 && def[p - 1] == 0x25 && def[p..p + 4] == default_mask)
+                .expect("expected `and eax, LANE_MASK`");
+            assert_eq!(&small[imm_at..imm_at + 4], &small_mask);
         }
     }
 
@@ -1201,6 +1631,42 @@ mod tests {
     }
 
     #[test]
+    fn copies_made_while_the_drain_lost_its_core_are_taken_by_it_and_are_no_stragglers() {
+        let src = [0x6666_0000u32, 1, 2, 3, 4, 5, 6, 7];
+        for (most_late, taken, stragglers) in [(u64::MAX, 2, 8), (4, 10, 0)] {
+            let lanes = Box::new(Lanes::new());
+            let first = TitleThread::enter(&lanes);
+            let second = TitleThread::enter(&lanes);
+            let call = copier(&lanes, &SITES[0]);
+            let mut dst = [[0u32; 8]; 10];
+            let base = dst.as_mut_ptr() as usize;
+            let index_of = |t: &TitleThread| field(t.lane(), LANE_INDEX).load(Ordering::Relaxed) as usize;
+            let (read, reading) = (index_of(&first), index_of(&second));
+            assert!(read < reading);
+            let mut drain = CompactDrain::new(&lanes, noop_compact_sink, noop_begin_epoch);
+            drain.most_late = most_late;
+            first.current();
+            for slot in 8..10 {
+                call(base, slot * 32, &src as *const [u32; 8] as usize);
+            }
+            let mut copied = false;
+            let drained = drain.drain_batch_observed(|lane| {
+                if lane == reading && !std::mem::replace(&mut copied, true) {
+                    first.current();
+                    for slot in 0..8 {
+                        call(base, slot * 32, &src as *const [u32; 8] as usize);
+                    }
+                }
+            });
+            assert_eq!((drained.lost, drain.records.len(), drain.stragglers.len()), (0, taken, 0));
+            drain.records.clear();
+            let drained = drain.drain_batch();
+            assert_eq!((drained.lost, drained.next, drained.pending), (0, 10, false));
+            assert_eq!((drain.records.len(), drain.stragglers.len()), (10 - taken, stragglers));
+        }
+    }
+
+    #[test]
     fn review2_an_older_record_handed_over_after_a_newer_one_is_a_straggler() {
         let lanes = Box::new(Lanes::new());
         let older = TitleThread::enter(&lanes);
@@ -1327,6 +1793,58 @@ mod tests {
         assert_eq!(got, vec![(base as u64, src), (base as u64 + 32, src)]);
         assert_eq!(field(lanes.lane(SHARED_LANE), LANE_LOCK).load(Ordering::Relaxed), 0, "the shared lane is left unlocked");
     }
+
+    #[test]
+    fn table_lanes_plain_split_matches_unsplit_drain_byte_for_byte() {
+        let samples: [[u32; 8]; 6] = [
+            [0x1111_0001, 2, 3, 0x0000_0000, 5, 6, 7, 8], // plain (bit 31 = 0)
+            [0x2222_0001, 2, 3, 0x8000_0000, 5, 6, 7, 8], // image T# (bit 31 = 1)
+            [0x3333_0001, 2, 3, 0x7fff_ffff, 5, 6, 7, 8], // plain (bit 31 = 0)
+            [0x4444_0001, 2, 3, 0x9000_0001, 5, 6, 7, 8], // image T# (bit 31 = 1)
+            [0x5555_0001, 2, 3, 0x1000_0000, 5, 6, 7, 8], // plain (bit 31 = 0)
+            [0x6666_0001, 2, 3, 0xffff_ffff, 5, 6, 7, 8], // image T# (bit 31 = 1)
+        ];
+
+        let run = |split_plain: bool| {
+            let lanes = Box::new(Lanes::new());
+            let _thread = TitleThread::enter(&lanes);
+            let mut dst = [[0u32; 8]; 6];
+            let base = dst.as_mut_ptr() as usize;
+            let call = copier(&lanes, &SITES[0]);
+            for (i, sample) in samples.iter().enumerate() {
+                call(base, i * 32, sample as *const [u32; 8] as usize);
+            }
+            assert_eq!(dst, samples, "copied descriptor bytes must match sources");
+            let mut drain = CompactDrain::new(&lanes, noop_compact_sink, noop_begin_epoch);
+            drain.split_plain = Some(split_plain);
+            let drained = drain.drain_batch();
+            (drained.lost, drained.unmapped, drained.next, drain.records, drain.plain, drain.stragglers, base as u64)
+        };
+
+        let (lost_off, unm_off, next_off, rec_off, plain_off, str_off, base_off) = run(false);
+        let (lost_on, unm_on, next_on, rec_on, plain_on, str_on, base_on) = run(true);
+
+        assert_eq!((lost_off, unm_off, next_off), (0, 0, samples.len() as u64));
+        assert_eq!((lost_on, unm_on, next_on), (0, 0, samples.len() as u64));
+        assert!(plain_off.is_empty());
+        assert!(str_off.is_empty() && str_on.is_empty());
+
+        let expected_images: Vec<(u64, [u32; 8])> = rec_off
+            .iter()
+            .filter(|(_, w)| (w[3] >> 31) != 0)
+            .map(|&(at, w)| (at - base_off, w))
+            .collect();
+        let expected_plain: Vec<u64> = rec_off
+            .iter()
+            .filter(|(_, w)| (w[3] >> 31) == 0)
+            .map(|&(at, _)| at - base_off)
+            .collect();
+
+        let got_images_on: Vec<(u64, [u32; 8])> = rec_on.iter().map(|&(at, w)| (at - base_on, w)).collect();
+        let got_plain_on: Vec<u64> = plain_on.iter().map(|&at| at - base_on).collect();
+        assert_eq!(got_images_on, expected_images);
+        assert_eq!(got_plain_on, expected_plain);
+    }
 }
 
 #[cfg(test)]
@@ -1401,5 +1919,45 @@ mod pool_scan_tests {
         assert_eq!(MARK_ALL_COUNT.load(Ordering::Relaxed), 1, "a lapped lane marks the whole pool");
         assert_eq!(cursors[1].load(Ordering::Acquire), lapped);
         assert!(MARKED_SLOTS.lock().unwrap().iter().all(|&s| s == pool_start + 8192));
+    }
+
+    #[test]
+    fn own_lane_copy_publishes_batch_and_writes_slots() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let lanes = Box::new(Lanes::new());
+        let lane_ptr = lanes.make(0).expect("a lane");
+        let lane = OwnLane::from_raw(lane_ptr);
+        let srcs: [[u32; 8]; 3] = [
+            [0x1111_0001; 8],
+            [0x2222_0002; 8],
+            [0x3333_0003; 8],
+        ];
+        let mut dsts: [[u32; 8]; 3] = [[0; 8]; 3];
+        let src_ptrs = [
+            srcs[0].as_ptr() as usize,
+            srcs[1].as_ptr() as usize,
+            srcs[2].as_ptr() as usize,
+        ];
+        let dst_ptrs = [
+            dsts[0].as_mut_ptr() as usize,
+            dsts[1].as_mut_ptr() as usize,
+            dsts[2].as_mut_ptr() as usize,
+        ];
+        unsafe { lane.copy(&src_ptrs, &dst_ptrs) };
+        assert_eq!(dsts, srcs);
+        assert_eq!(field(lane_ptr, LANE_CLAIMED).load(Ordering::Acquire), 3);
+        assert_eq!(field(lane_ptr, LANE_PUBLISHED).load(Ordering::Acquire), 3);
+        assert_eq!(field(lane_ptr, LANE_DESTINATION).load(Ordering::Acquire), 0);
+        let mask = ring_words() - 1;
+        for i in 0..3 {
+            let recorded_dst = field(lane_ptr, LANE_DSTS + 8 * (i & DEST_MASK)).load(Ordering::Relaxed);
+            assert_eq!(recorded_dst, dst_ptrs[i] as u64);
+            let recorded_words = unsafe {
+                ((lane_ptr + LANE_WORDS + 32 * (i & mask)) as *const [u32; 8]).read_unaligned()
+            };
+            assert_eq!(recorded_words, srcs[i]);
+        }
     }
 }

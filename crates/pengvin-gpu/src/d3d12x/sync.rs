@@ -1,5 +1,6 @@
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use crate::fast_hash::FastMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Condvar, Mutex};
@@ -23,7 +24,7 @@ pub(crate) const LANES: usize =
     1 + crate::vk::context::MAX_FAMILY_QUEUES as usize + crate::vk::context::MAX_TRANSFER_QUEUES as usize;
 
 static LAST: [AtomicU64; LANES] = [const { AtomicU64::new(0) }; LANES];
-type Lists = HashMap<VkCommandBuffer, Recording>;
+type Lists = FastMap<VkCommandBuffer, Recording>;
 
 #[derive(Default)]
 struct Recordings {
@@ -43,9 +44,9 @@ impl Recordings {
         recent.push_back((closed, value));
     }
 
-    fn unconfirmed(&self, completed: Points) -> HashMap<u64, u16> {
+    fn unconfirmed(&self, completed: Points) -> FastMap<u64, u16> {
         const { assert!(LANES <= u16::BITS as usize) }
-        let mut mask = HashMap::new();
+        let mut mask = FastMap::default();
         for (lane, sent) in self.recent.iter().enumerate() {
             for &(closed, value) in sent {
                 if value > completed[lane] {
@@ -103,6 +104,10 @@ struct Recording {
     things: Vec<Box<dyn Any + Send>>,
     pending: usize,
     sent: Points,
+    /// Whether this recording was sent since it was last `opened`: `sent` may be of the one before.
+    went: bool,
+    /// When it was last `opened`.
+    since: Option<std::time::Instant>,
     /// Let go while submissions of it were queued, by its list (`Some(false)`) or by its allocator (`Some(true)`): the last of
     /// them ends it.
     gone: Option<bool>,
@@ -112,7 +117,30 @@ impl Recording {
     fn queued(&self) -> bool {
         self.pending != 0
     }
+
+    /// Its order among the recordings while the card may still be sent it for the first time, or it waits in our queue.
+    /// One begun [`UNSENT_CAP`] before `now` and not handed to us counts no more: a list the title keeps and never sends
+    /// would hold everything let go after it to the cap.
+    fn unsent(&self, now: std::time::Instant) -> Option<u64> {
+        let order = if self.turn != 0 { self.list_start } else { self.id };
+        let kept = self.since.is_some_and(|since| now.saturating_duration_since(since) >= UNSENT_CAP);
+        (self.queued() || (self.turn != 0 && !self.went && !kept)).then_some(order)
+    }
 }
+
+/// What [`retire_unsent`] keeps, until every recording begun by `max_turn` was sent or let go, or [`UNSENT_CAP`] passed.
+struct Unsent {
+    max_turn: u64,
+    at: std::time::Instant,
+    thing: Box<dyn Any + Send>,
+}
+
+/// A recording the title keeps and never sends must not hold memory for good: past this, only the work sent is waited for.
+const UNSENT_CAP: std::time::Duration = std::time::Duration::from_secs(1);
+static UNSENT: Mutex<Vec<Unsent>> = Mutex::new(Vec::new());
+static UNSENT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static UNSENT_CAPPED: AtomicU64 = AtomicU64::new(0);
+static UNSENT_PUSHED: AtomicU64 = AtomicU64::new(0);
 
 fn lists() -> pengvin_probe::MutexGuard<'static, Recordings> {
     LISTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -523,6 +551,8 @@ pub(super) fn opened_in(cmd: VkCommandBuffer, list_start: Option<u64>) -> u64 {
     list.turn = turn;
     list.list_start = list_start.unwrap_or(turn);
     list.closed = RECORDING;
+    list.went = false;
+    list.since = Some(std::time::Instant::now());
     let before = list.scratch.take();
     drop(lists);
     drop(before);
@@ -592,6 +622,61 @@ pub(super) fn abandon_list(recordings: &mut Vec<(VkCommandBuffer, u64)>) {
         end(&mut lists.live, &cmds, false)
     };
     let_go(ended);
+}
+
+const CMD_VEC_MAX_CAP: usize = 256;
+const CMD_VEC_MAX_POOL: usize = 32;
+
+/// `PENGVIN_QUEUE_SCRATCH=1` (off by default): recycles `Vec<VkCommandBuffer>` allocations
+/// across `ExecuteCommandLists` batches (capped at 32 vectors of capacity <= 256).
+static QUEUE_SCRATCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    let on = std::env::var_os("PENGVIN_QUEUE_SCRATCH").is_some_and(|v| v == "1");
+    if on {
+        tracing::info!(
+            "queue: command-buffer Vec scratch pool enabled (PENGVIN_QUEUE_SCRATCH=1)"
+        );
+    }
+    on
+});
+static CMD_VEC_POOL: std::sync::Mutex<Vec<Vec<VkCommandBuffer>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn take_cmd_vec_from(pool: &mut Vec<Vec<VkCommandBuffer>>, min_cap: usize) -> Vec<VkCommandBuffer> {
+    if let Some(mut v) = pool.pop() {
+        v.clear();
+        if v.capacity() < min_cap {
+            v.reserve(min_cap);
+        }
+        return v;
+    }
+    Vec::with_capacity(min_cap)
+}
+
+fn recycle_cmd_vec_into(pool: &mut Vec<Vec<VkCommandBuffer>>, v: &mut Vec<VkCommandBuffer>) {
+    if v.capacity() == 0 || v.capacity() > CMD_VEC_MAX_CAP || pool.len() >= CMD_VEC_MAX_POOL {
+        return;
+    }
+    let mut recycled = std::mem::take(v);
+    recycled.clear();
+    pool.push(recycled);
+}
+
+pub(super) fn take_cmd_vec(min_cap: usize) -> Vec<VkCommandBuffer> {
+    if *QUEUE_SCRATCH
+        && let Ok(mut pool) = CMD_VEC_POOL.try_lock()
+    {
+        return take_cmd_vec_from(&mut pool, min_cap);
+    }
+    Vec::with_capacity(min_cap)
+}
+
+fn recycle_cmd_vec(v: &mut Vec<VkCommandBuffer>) {
+    if !*QUEUE_SCRATCH || v.capacity() == 0 || v.capacity() > CMD_VEC_MAX_CAP {
+        return;
+    }
+    if let Ok(mut pool) = CMD_VEC_POOL.try_lock() {
+        recycle_cmd_vec_into(&mut pool, v);
+    }
 }
 
 #[derive(Default)]
@@ -665,7 +750,7 @@ pub(crate) fn hold<T: Send + 'static>(cmd: VkCommandBuffer, thing: T) {
     attached(&mut lists().live, cmd).things.push(thing);
 }
 
-pub(super) fn unconfirmed_closes() -> HashMap<u64, u16> {
+pub(super) fn unconfirmed_closes() -> FastMap<u64, u16> {
     let lanes = active_lanes();
     let Ok(lists) = LISTS.try_lock() else { return Default::default() };
     lists.unconfirmed(std::array::from_fn(|i| {
@@ -676,7 +761,7 @@ pub(super) fn unconfirmed_closes() -> HashMap<u64, u16> {
 pub(crate) fn progress(execution: &mut pengvin_core::diagnostics::gpu::Execution) {
     use pengvin_core::diagnostics::gpu::{LANES as TOLD, Lane, Queue};
     execution.recordings = OPENED.load(Ordering::Relaxed);
-    let retiring = RETIRED_COUNT.load(Ordering::Relaxed) + PENDING_SINCE_COUNT.load(Ordering::Relaxed);
+    let retiring = RETIRED_COUNT.load(Ordering::Relaxed) + PENDING_SINCE_COUNT.load(Ordering::Relaxed) + UNSENT_COUNT.load(Ordering::Relaxed);
     execution.retiring = retiring.min(u32::MAX as usize) as u32;
     let Some(vk) = backend::initialized() else {
         return;
@@ -732,7 +817,7 @@ struct ClockOrderEntry {
 
 struct ClockOrderState {
     next_gen: u64,
-    map: HashMap<VkCommandBuffer, ClockOrderEntry>,
+    map: FastMap<VkCommandBuffer, ClockOrderEntry>,
 }
 
 struct ClockOrderTracker {
@@ -746,7 +831,7 @@ impl ClockOrderTracker {
         Self {
             state: std::sync::Mutex::new(ClockOrderState {
                 next_gen: 1,
-                map: HashMap::new(),
+                map: FastMap::default(),
             }),
             len: AtomicUsize::new(0),
             cv: std::sync::Condvar::new(),
@@ -971,6 +1056,7 @@ impl Recording {
     fn submitted(&mut self, lane: usize, value: u64) -> Option<Points> {
         let before = (self.sent[lane] == 0 && self.sent != [0; LANES]).then_some(self.sent);
         self.sent[lane] = self.sent[lane].max(value);
+        self.went = true;
         before
     }
 }
@@ -1240,6 +1326,110 @@ pub(crate) fn retire_since<T: Send + 'static>(thing: T, born: u64) {
     }
 }
 
+/// Keeps `thing` until every list begun so far, open or closed, was sent or let go, then until the card has passed
+/// every submission sent by then. `retire_since` takes a list closed before `born` as done with, which suits a slot read
+/// when the list runs; memory a closed list names by address needs this one.
+pub(crate) fn retire_unsent<T: Send + 'static>(thing: T) {
+    RETIRING.fetch_add(1, Ordering::Relaxed);
+    UNSENT_PUSHED.fetch_add(1, Ordering::Relaxed);
+    let max_turn = OPENED.load(Ordering::Acquire);
+    let was_empty = {
+        let mut unsent = UNSENT.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = unsent.is_empty();
+        unsent.push(Unsent { max_turn, at: std::time::Instant::now(), thing: Box::new(RetireGuard(thing)) });
+        UNSENT_COUNT.store(unsent.len(), Ordering::SeqCst);
+        was_empty
+    };
+    if was_empty {
+        wake_reaper();
+    }
+}
+
+/// The oldest order of a recording not sent yet, and the last recording begun when it was read.
+fn unsent_floor<'a>(live: impl Iterator<Item = &'a Recording>) -> (u64, u64) {
+    unsent_floor_at(live, std::time::Instant::now())
+}
+
+fn unsent_floor_at<'a>(live: impl Iterator<Item = &'a Recording>, now: std::time::Instant) -> (u64, u64) {
+    let floor = live.filter_map(|list| list.unsent(now)).min().unwrap_or(u64::MAX);
+    (floor, OPENED.load(Ordering::Acquire))
+}
+
+fn sweep_unsent(clocks: &Clocks) {
+    if UNSENT_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let (floor, watermark) = {
+        let lists = lists();
+        unsent_floor(lists.live.values())
+    };
+    let (mut clear, mut capped) = (Vec::new(), 0);
+    {
+        let mut unsent = UNSENT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < unsent.len() {
+            let sent = unsent[i].max_turn <= watermark && unsent[i].max_turn < floor;
+            let late = !sent && unsent[i].at.elapsed() >= UNSENT_CAP;
+            if sent || late {
+                capped += u64::from(late);
+                clear.push(unsent.swap_remove(i).thing);
+            } else {
+                i += 1;
+            }
+        }
+        if clear.is_empty() {
+            return;
+        }
+        // Counted as retired before it stops being counted here: the reaper never sees neither.
+        let points = active_lane_points(&clocks.lanes);
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        retired.extend(clear.into_iter().map(|thing| Retired { points, _thing: thing }));
+        RETIRED_COUNT.store(retired.len(), Ordering::SeqCst);
+        UNSENT_COUNT.store(unsent.len(), Ordering::SeqCst);
+    }
+    if capped != 0 {
+        let before = UNSENT_CAPPED.fetch_add(capped, Ordering::Relaxed);
+        if before == 0 || (before + capped).ilog2() != before.ilog2() {
+            tracing::warn!(times = before + capped, "sync: memory let go was held for a list never sent; past the cap only the work sent is waited for");
+        }
+    }
+}
+
+/// Snapshot of lists currently unsent and `retire_unsent` queue state, for `PENGVIN_QUEUE_STATS=1`.
+pub(super) struct UnsentStats {
+    pub(super) lists: usize,
+    pub(super) oldest_ms: u64,
+    pub(super) items: usize,
+    pub(super) capped: u64,
+    pub(super) pushed: u64,
+}
+
+pub(super) fn unsent_stats() -> UnsentStats {
+    let now = std::time::Instant::now();
+    let (lists_count, oldest_ms) = {
+        let lists = lists();
+        let mut count = 0usize;
+        let mut oldest_ns = 0u128;
+        for rec in lists.live.values() {
+            // As of its beginning, so one past the cap is still counted.
+            if rec.unsent(rec.since.unwrap_or(now)).is_some() {
+                count += 1;
+                if let Some(at) = rec.since {
+                    oldest_ns = oldest_ns.max(now.saturating_duration_since(at).as_nanos());
+                }
+            }
+        }
+        (count, (oldest_ns / 1_000_000) as u64)
+    };
+    UnsentStats {
+        lists: lists_count,
+        oldest_ms,
+        items: UNSENT_COUNT.load(Ordering::Relaxed),
+        capped: UNSENT_CAPPED.load(Ordering::Relaxed),
+        pushed: UNSENT_PUSHED.load(Ordering::Relaxed),
+    }
+}
+
 pub(crate) fn retiring() -> u64 {
     RETIRING.load(Ordering::Relaxed)
 }
@@ -1254,6 +1444,22 @@ pub(crate) fn retire_passed<T: 'static>(cmds: &[VkCommandBuffer], ours: impl Fn(
     let snapshot = OpenSnapshot { watermark: OPENED.load(Ordering::Acquire), entries };
     let picked = |thing: &(dyn Any + Send)| thing.downcast_ref::<RetireGuard<T>>().is_some_and(|g| ours(&g.0));
     let mut gone: Vec<Box<dyn Any + Send>> = Vec::new();
+    let (floor, _) = {
+        let lists = lists();
+        unsent_floor(cmds.iter().filter_map(|c| lists.live.get(c)))
+    };
+    {
+        let mut unsent = UNSENT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < unsent.len() {
+            if picked(&*unsent[i].thing) && unsent[i].max_turn < floor {
+                gone.push(unsent.swap_remove(i).thing);
+            } else {
+                i += 1;
+            }
+        }
+        UNSENT_COUNT.store(unsent.len(), Ordering::SeqCst);
+    }
     {
         let mut pending = PENDING_SINCE.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
@@ -1266,11 +1472,14 @@ pub(crate) fn retire_passed<T: 'static>(cmds: &[VkCommandBuffer], ours: impl Fn(
         }
         PENDING_SINCE_COUNT.store(pending.len(), Ordering::SeqCst);
     }
+    let picked_retired = |thing: &(dyn Any + Send)| {
+        picked(thing) || thing.downcast_ref::<T>().is_some_and(&ours)
+    };
     {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < retired.len() {
-            if picked(&*retired[i]._thing) {
+            if picked_retired(&*retired[i]._thing) {
                 gone.push(retired.swap_remove(i)._thing);
             } else {
                 i += 1;
@@ -1283,6 +1492,13 @@ pub(crate) fn retire_passed<T: 'static>(cmds: &[VkCommandBuffer], ours: impl Fn(
 
 impl Drop for Batch {
     fn drop(&mut self) {
+        struct RecycleGuard<'a>(&'a mut Vec<VkCommandBuffer>);
+        impl Drop for RecycleGuard<'_> {
+            fn drop(&mut self) {
+                recycle_cmd_vec(self.0);
+            }
+        }
+        let _recycle = RecycleGuard(&mut self.cmds);
         if self.recordings.is_empty() {
             return;
         }
@@ -1292,7 +1508,7 @@ impl Drop for Batch {
         let ended = {
             let mut lists = lists();
             let mut gone: [SmallVec<[VkCommandBuffer; 4]>; 2] = Default::default();
-            for (&cmd, &(id, closed)) in self.cmds.iter().zip(&self.recordings) {
+            for (&cmd, &(id, closed)) in _recycle.0.iter().zip(&self.recordings) {
                 let Some(list) = lists.live.get_mut(&cmd).filter(|l| l.id == id) else {
                     continue;
                 };
@@ -1496,15 +1712,18 @@ fn reaper_loop() {
     let mut dead = Vec::new();
     loop {
         sweep_pending_since(clocks, &mut open_scratch, &mut promoted);
+        sweep_unsent(clocks);
         collect_into(clocks, &mut dead);
         super::readback::drain_completed();
         if PENDING_SINCE_COUNT.load(Ordering::Acquire) == 0
+            && UNSENT_COUNT.load(Ordering::Acquire) == 0
             && RETIRED_COUNT.load(Ordering::Acquire) == 0
             && !super::readback::needs_reaper()
         {
             let mut active = r.lock.lock().unwrap_or_else(|e| e.into_inner());
             r.parked.store(true, Ordering::SeqCst);
             while PENDING_SINCE_COUNT.load(Ordering::SeqCst) == 0
+                && UNSENT_COUNT.load(Ordering::SeqCst) == 0
                 && RETIRED_COUNT.load(Ordering::SeqCst) == 0
                 && !super::readback::needs_reaper()
             {
@@ -3020,7 +3239,7 @@ mod tests {
     #[test]
     fn completion_keeps_an_earlier_submission_on_another_lane() {
         let cmd = 1;
-        let mut points = Lists::new();
+        let mut points = Lists::default();
         record_points(&mut points, &[cmd], 0, 9);
         record_points(&mut points, &[cmd], 1, 5);
         let last = submitted_points(&points, &[cmd]);
@@ -3032,7 +3251,7 @@ mod tests {
     #[test]
     fn a_second_lane_is_told_with_the_points_held_on_the_first_and_whether_they_were_reached() {
         let cmd = 1;
-        let mut points = Lists::new();
+        let mut points = Lists::default();
         assert!(
             record_points(&mut points, &[cmd], 0, 9).is_empty(),
             "a first lane"
@@ -3064,7 +3283,7 @@ mod tests {
 
     #[test]
     fn completion_combines_latest_points_for_the_selected_buffers() {
-        let mut points = Lists::new();
+        let mut points = Lists::default();
         record_points(&mut points, &[1, 2], 0, 8);
         record_points(&mut points, &[1], 0, 9);
         record_points(&mut points, &[2], 0, 10);
@@ -3234,6 +3453,33 @@ mod tests {
         assert_eq!(dead.len(), 1);
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].points[0], 10);
+    }
+
+    #[test]
+    fn a_list_counts_as_unsent_until_it_is_sent_and_again_once_reopened() {
+        let cmd = 0x7700_0101;
+        let floor = || unsent_floor(lists().live.get(&cmd).into_iter()).0;
+        let turn = opened(cmd);
+        assert_eq!(floor(), turn, "open");
+        closed(cmd);
+        assert_eq!(floor(), turn, "closed, never sent");
+        let later = || unsent_floor_at(lists().live.get(&cmd).into_iter(), std::time::Instant::now() + UNSENT_CAP).0;
+        assert_eq!(later(), u64::MAX, "kept past the cap, it holds nothing");
+        let mut batch = deferred(&[cmd]);
+        assert_eq!(later(), turn, "in our queue it counts however old");
+        assert_eq!(floor(), turn, "waiting in our queue");
+        batch.sent = Some((0, 1));
+        drop(batch);
+        assert_eq!(floor(), u64::MAX, "sent");
+        let batch = deferred(&[cmd]);
+        assert_eq!(floor(), turn, "queued once more");
+        drop(batch);
+        abandoned(cmd, turn);
+        let again = opened(cmd);
+        assert_eq!(floor(), again, "recorded again: the sends before do not count");
+        abandoned(cmd, again);
+        discarded(&[cmd]);
+        assert_eq!(floor(), u64::MAX);
     }
 
     struct Held(Arc<AtomicBool>);
@@ -4239,5 +4485,31 @@ mod recording_generation_tests {
         drop(rec_lhs);
 
         discarded(&[cmd_a, cmd_b, cmd_c]);
+    }
+
+    #[test]
+    fn queue_scratch_recycles_within_cap_and_drops_oversized() {
+        let mut pool = Vec::new();
+        let mut small = Vec::with_capacity(16);
+        small.push(0x1234);
+        let ptr = small.as_ptr();
+        recycle_cmd_vec_into(&mut pool, &mut small);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(small.capacity(), 0);
+
+        let reused = take_cmd_vec_from(&mut pool, 8);
+        assert!(reused.is_empty());
+        assert_eq!(reused.as_ptr(), ptr, "pooled allocation must be reused");
+        assert!(pool.is_empty());
+
+        let mut oversized = Vec::with_capacity(CMD_VEC_MAX_CAP + 1);
+        recycle_cmd_vec_into(&mut pool, &mut oversized);
+        assert!(pool.is_empty(), "oversized Vec must not be pooled");
+
+        for _ in 0..(CMD_VEC_MAX_POOL + 8) {
+            let mut v = Vec::with_capacity(4);
+            recycle_cmd_vec_into(&mut pool, &mut v);
+        }
+        assert_eq!(pool.len(), CMD_VEC_MAX_POOL, "pool must cap at 32 vectors");
     }
 }

@@ -379,7 +379,7 @@ fn shortcut(exe: &Path) -> Result<(), Failure> {
     );
     std::fs::write(&title_entry, title).at(title_entry.display())?;
     let text = format!(
-        "[Desktop Entry]\nType=Application\nName=PengVIn Launcher\nComment=Set up and run the title\nExec={exe} gui\nIcon=pengvin\nCategories=Game;\nStartupWMClass=pengvin\nTerminal=false\n"
+        "[Desktop Entry]\nType=Application\nName=PengVIn AMD\nComment=Set up and run the title\nExec={exe} gui\nIcon=pengvin\nCategories=Game;\nStartupWMClass=pengvin\nTerminal=false\n"
     );
     std::fs::write(&entry, text).at(entry.display())
 }
@@ -418,8 +418,8 @@ pub enum Channel {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Host {
-    #[default]
     Radicle,
+    #[default]
     GitHub,
     GitLab,
     Custom,
@@ -435,7 +435,10 @@ pub enum Fetch {
     Custom,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Where PengVIn AMD is published. install.sh names it too.
+const HOME: &str = "https://github.com/bulletforce885-commits/pengvin-amd";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct UpdateSource {
     pub host: Host,
@@ -446,11 +449,17 @@ pub struct UpdateSource {
     pub command: String,
 }
 
+impl Default for UpdateSource {
+    fn default() -> Self {
+        Self { host: Host::GitHub, address: HOME.into(), fetch: Fetch::Git, command: String::new() }
+    }
+}
+
 impl UpdateSource {
     fn args(&self) -> Result<Vec<String>, Failure> {
         let address = self.address.trim();
         let address = match self.host {
-            Host::Radicle => return Ok(Vec::new()),
+            Host::Radicle => return Ok(vec!["--radicle".into()]),
             _ if address.is_empty() => return Err(Failure::Requirement("Add the update address first".into())),
             _ => address,
         };
@@ -663,7 +672,9 @@ mod tests {
         let args = |host, address: &str, fetch, command: &str| {
             UpdateSource { host, address: address.into(), fetch, command: command.into() }.args().map_err(|f| f.message().to_owned())
         };
-        assert_eq!(args(Host::Radicle, "ignored", Fetch::Gh, ""), Ok(vec![]));
+        assert_eq!(args(Host::Radicle, "ignored", Fetch::Gh, ""), Ok(vec!["--radicle".into()]));
+        assert_eq!(UpdateSource::default().args().ok(), Some(vec![format!("--host={HOME}"), "--fetch=git".into()]));
+        assert!(include_str!("../../../install.sh").contains(&format!("home={HOME}\n")));
         assert_eq!(
             args(Host::GitHub, " https://github.com/owner/repo ", Fetch::Git, ""),
             Ok(vec!["--host=https://github.com/owner/repo".into(), "--fetch=git".into()])

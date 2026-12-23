@@ -948,9 +948,35 @@ struct Live {
 
 static LIVE: OnceLock<Option<Live>> = OnceLock::new();
 
+/// `PENGVIN_COMPUTE_MARKS=1` (off by default): marks only direct and indirect compute dispatches
+/// (`Kind::Dispatch` and `Kind::IndirectDispatch`), skipping graphics draws and internal kernels.
+#[inline]
+fn compute_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PENGVIN_COMPUTE_MARKS").is_some_and(|v| v == "1"))
+}
+
+#[inline]
+fn should_mark(all: bool, compute: bool, kind: Kind) -> bool {
+    all || (compute && matches!(kind, Kind::Dispatch | Kind::IndirectDispatch))
+}
+
 #[inline]
 pub(crate) fn enabled() -> bool {
     crate::settings::settings().marks
+}
+
+#[inline]
+pub(crate) fn compute_enabled() -> bool {
+    enabled() || compute_only()
+}
+
+/// Total calls actually recorded into the live marker ring so far (`0` when marks are off).
+#[inline]
+pub(crate) fn marked_calls() -> u64 {
+    LIVE.get()
+        .and_then(Option::as_ref)
+        .map_or(0, |l| l.table.next_id().saturating_sub(1))
 }
 
 /// Initializes and returns the live shared host-coherent marker ring and sampler thread.
@@ -960,7 +986,7 @@ pub(crate) fn enabled() -> bool {
 /// signals one (best-effort hang diagnosis).
 #[inline]
 fn live() -> Option<&'static Live> {
-    if !enabled() {
+    if !compute_enabled() {
         return None;
     }
     LIVE.get_or_init(|| {
@@ -1025,10 +1051,17 @@ fn live() -> Option<&'static Live> {
                 return None;
             }
         };
-        tracing::warn!(
-            slots = SLOTS,
-            "gpu marks: on (dev.marks); marking title draws, direct/indirect dispatches, list copies/fills/clears/resolves, and internal list kernels (auxiliary copies/clears in barriers/sync/textures/readback/bindless_split/a8_copy are unmarked; overlapping reusable-list replays share slot ids, serialized replays are swept every 100 ms so short replays between sweeps may be missed, and an unexecuted id pins the cursor until the ring wraps)"
-        );
+        if enabled() {
+            tracing::warn!(
+                slots = SLOTS,
+                "gpu marks: on (dev.marks); marking title draws, direct/indirect dispatches, list copies/fills/clears/resolves, and internal list kernels (auxiliary copies/clears in barriers/sync/textures/readback/bindless_split/a8_copy are unmarked; overlapping reusable-list replays share slot ids, serialized replays are swept every 100 ms so short replays between sweeps may be missed, and an unexecuted id pins the cursor until the ring wraps)"
+            );
+        } else {
+            tracing::warn!(
+                slots = SLOTS,
+                "gpu marks: compute-only mode on (PENGVIN_COMPUTE_MARKS=1); marking direct and indirect compute dispatches only"
+            );
+        }
         Some(Live {
             vk,
             table,
@@ -1082,6 +1115,9 @@ pub(crate) fn begin(
     extra: u64,
     root_args: Option<&[u32; COMPUTE_ROOT_WORDS]>,
 ) -> u64 {
+    if !should_mark(enabled(), compute_only(), kind) {
+        return 0;
+    }
     let Some(live) = live() else {
         return 0;
     };
@@ -1108,6 +1144,9 @@ pub(crate) fn begin(
 
 #[inline]
 pub(crate) fn begin_internal(cmd: VkCommandBuffer, site: InternalSite) -> u64 {
+    if !enabled() {
+        return 0;
+    }
     begin(
         cmd,
         [site as u32, 0, 0, 0],
@@ -1572,5 +1611,23 @@ mod tests {
         assert_eq!(begin(0, [1, 0, 0, 0], Kind::Draw, [3, 1, 0], 0, None), 0);
         assert_eq!(begin_internal(0, InternalSite::CopyMemory), 0);
         end(0, 0);
+    }
+
+    #[test]
+    fn compute_only_mode_marks_only_dispatches() {
+        for kind in [
+            Kind::Draw,
+            Kind::Indexed,
+            Kind::Mesh,
+            Kind::IndirectDraw,
+            Kind::Dispatch,
+            Kind::IndirectDispatch,
+            Kind::Internal,
+        ] {
+            assert!(!should_mark(false, false, kind));
+            assert!(should_mark(true, false, kind));
+            let want = matches!(kind, Kind::Dispatch | Kind::IndirectDispatch);
+            assert_eq!(should_mark(false, true, kind), want);
+        }
     }
 }

@@ -52,6 +52,176 @@ type Out = *mut *mut c_void;
 
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
+/// `PENGVIN_QUEUE_STATS=1` (off by default): tracks decompressed bytes/frame, `DECODED` cache
+/// hits, and the peak single-frame decompressed byte count in each 5 s window.
+static QUEUE_STATS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("PENGVIN_QUEUE_STATS").is_some_and(|v| v == "1"));
+
+const DEFAULT_DECODE_GUARD_QUEUED: usize = 16;
+const DEFAULT_DECODE_GUARD_WAIT_MS: u64 = 50;
+
+/// `PENGVIN_DECODE_GUARD` (off by default): keeps background decompression at 1 worker unless
+/// total queued reads exceed `N` or the oldest queued read has waited at least `T` ms, in which
+/// case it opens up to 2 background workers. `=1` uses `N=16, T=50 ms`; `=N,T` overrides both.
+fn parse_decode_guard(raw: Option<&str>) -> Option<(usize, Duration)> {
+    let raw = raw?.trim();
+    if raw == "1" {
+        return Some((
+            DEFAULT_DECODE_GUARD_QUEUED,
+            Duration::from_millis(DEFAULT_DECODE_GUARD_WAIT_MS),
+        ));
+    }
+    let (n, t_ms) = raw.split_once(',')?;
+    let max_queued = n.trim().parse::<usize>().ok().filter(|&v| v > 0)?;
+    let max_wait_ms = t_ms.trim().parse::<u64>().ok().filter(|&v| v > 0)?;
+    Some((max_queued, Duration::from_millis(max_wait_ms)))
+}
+
+static DECODE_GUARD: std::sync::LazyLock<Option<(usize, Duration)>> =
+    std::sync::LazyLock::new(|| {
+        let raw = std::env::var("PENGVIN_DECODE_GUARD").ok();
+        let parsed = parse_decode_guard(raw.as_deref());
+        if let Some((max_queued, max_wait)) = parsed {
+            tracing::info!(
+                max_queued,
+                max_wait_ms = max_wait.as_millis() as u64,
+                "dstorage: guarded background decode budget enabled (PENGVIN_DECODE_GUARD)"
+            );
+        }
+        parsed
+    });
+
+struct DecompWindow {
+    since: Instant,
+    frames_start: u64,
+    cur_frame: u64,
+    cur_frame_bytes: u64,
+    max_frame_bytes: u64,
+    decomp_bytes: u64,
+    decomp_reqs: u64,
+    decoded_hits: u64,
+    decoded_hit_bytes: u64,
+    max_queued_reads: u64,
+    max_staged_bytes: u64,
+    max_wait_us: u64,
+}
+
+impl DecompWindow {
+    fn new(now: Instant, frames_start: u64) -> Self {
+        Self {
+            since: now,
+            frames_start,
+            cur_frame: frames_start,
+            cur_frame_bytes: 0,
+            max_frame_bytes: 0,
+            decomp_bytes: 0,
+            decomp_reqs: 0,
+            decoded_hits: 0,
+            decoded_hit_bytes: 0,
+            max_queued_reads: 0,
+            max_staged_bytes: 0,
+            max_wait_us: 0,
+        }
+    }
+
+    fn record_decomp(&mut self, frame: u64, bytes: u64) {
+        if frame != self.cur_frame {
+            self.max_frame_bytes = self.max_frame_bytes.max(self.cur_frame_bytes);
+            self.cur_frame = frame;
+            self.cur_frame_bytes = 0;
+        }
+        self.cur_frame_bytes += bytes;
+        self.max_frame_bytes = self.max_frame_bytes.max(self.cur_frame_bytes);
+        self.decomp_bytes += bytes;
+        self.decomp_reqs += 1;
+    }
+
+    fn record_decoded_hit(&mut self, bytes: u64) {
+        self.decoded_hits += 1;
+        self.decoded_hit_bytes += bytes;
+    }
+
+    fn record_queue_sample(&mut self, queued_reads: u64, staged_bytes: u64, wait_us: u64) {
+        self.max_queued_reads = self.max_queued_reads.max(queued_reads);
+        self.max_staged_bytes = self.max_staged_bytes.max(staged_bytes);
+        self.max_wait_us = self.max_wait_us.max(wait_us);
+    }
+
+    fn maybe_log(&mut self, now: Instant, now_frames: u64) {
+        if now.duration_since(self.since) < Duration::from_secs(5) {
+            return;
+        }
+        let frames = now_frames.saturating_sub(self.frames_start).max(1);
+        let max_frame = self.max_frame_bytes.max(self.cur_frame_bytes);
+        const MIB: f64 = (1024 * 1024) as f64;
+        tracing::info!(
+            frames,
+            decomp_mib = format_args!("{:.2}", self.decomp_bytes as f64 / MIB),
+            decomp_mib_per_frame =
+                format_args!("{:.3}", self.decomp_bytes as f64 / (frames as f64 * MIB)),
+            max_frame_mib = format_args!("{:.2}", max_frame as f64 / MIB),
+            decomp_reqs = self.decomp_reqs,
+            decoded_hits = self.decoded_hits,
+            decoded_hit_mib = format_args!("{:.2}", self.decoded_hit_bytes as f64 / MIB),
+            queued_reads = self.max_queued_reads,
+            staged_mib = format_args!("{:.2}", self.max_staged_bytes as f64 / MIB),
+            max_wait_ms = format_args!("{:.2}", self.max_wait_us as f64 / 1000.0),
+            "dstorage: queue_stats"
+        );
+        self.since = now;
+        self.frames_start = now_frames;
+        self.cur_frame = now_frames;
+        self.cur_frame_bytes = 0;
+        self.max_frame_bytes = 0;
+        self.decomp_bytes = 0;
+        self.decomp_reqs = 0;
+        self.decoded_hits = 0;
+        self.decoded_hit_bytes = 0;
+        self.max_queued_reads = 0;
+        self.max_staged_bytes = 0;
+        self.max_wait_us = 0;
+    }
+}
+
+static DECOMP_WINDOW: std::sync::LazyLock<std::sync::Mutex<DecompWindow>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(DecompWindow::new(Instant::now(), pengvin_gpu::frames_begun()))
+    });
+
+#[inline]
+fn record_decomp_stat(bytes: u64) {
+    if !*QUEUE_STATS {
+        return;
+    }
+    if let Ok(mut w) = DECOMP_WINDOW.lock() {
+        let now_frames = pengvin_gpu::frames_begun();
+        w.record_decomp(now_frames, bytes);
+        w.maybe_log(Instant::now(), now_frames);
+    }
+}
+
+#[inline]
+fn record_decoded_hit_stat(bytes: u64) {
+    if !*QUEUE_STATS {
+        return;
+    }
+    if let Ok(mut w) = DECOMP_WINDOW.lock() {
+        w.record_decoded_hit(bytes);
+        w.maybe_log(Instant::now(), pengvin_gpu::frames_begun());
+    }
+}
+
+#[inline]
+fn record_queue_stat(queued_reads: u64, staged_bytes: u64, wait_us: u64) {
+    if !*QUEUE_STATS {
+        return;
+    }
+    if let Ok(mut w) = DECOMP_WINDOW.lock() {
+        w.record_queue_sample(queued_reads, staged_bytes, wait_us);
+        w.maybe_log(Instant::now(), pengvin_gpu::frames_begun());
+    }
+}
+
 pub(crate) extern "win64" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
@@ -532,11 +702,15 @@ unsafe impl Send for Job {}
 enum DecodeLimit {
     PerLane(usize),
     Shared(usize),
+    Guarded { max_queued: usize, max_wait: Duration },
     Ramping,
 }
 
 impl DecodeLimit {
     fn current() -> Self {
+        if let Some((max_queued, max_wait)) = *DECODE_GUARD {
+            return Self::Guarded { max_queued, max_wait };
+        }
         let manual = BUDGET.load(std::sync::atomic::Ordering::Relaxed);
         if manual != 0 {
             return Self::Shared(manual);
@@ -555,8 +729,24 @@ impl DecodeLimit {
         !matches!(self, Self::PerLane(_))
     }
 
-    fn full(self, lane: &mut Lane, inflating: usize, frame: u64) -> bool {
+    fn full_with_queue(
+        self,
+        lane: &mut Lane,
+        inflating: usize,
+        frame: u64,
+        queued_reads: usize,
+        oldest_wait: Duration,
+    ) -> bool {
         match self {
+            Self::Guarded { max_queued, max_wait } => {
+                if inflating == 0 {
+                    false
+                } else if inflating >= 2 {
+                    true
+                } else {
+                    !(queued_reads > max_queued || oldest_wait >= max_wait)
+                }
+            }
             Self::PerLane(n) => {
                 lane.running.len() - lane.parked >= n && *lane.limited_frame.get_or_insert(frame) == frame
             }
@@ -829,6 +1019,22 @@ impl Lanes {
         let across = limit.shared();
         let waited_on = across && self.lanes.values().any(|l| l.waiting);
         let inflating = self.inflating;
+        let (queued_reads, oldest_wait) = if matches!(limit, DecodeLimit::Guarded { .. }) {
+            let now = Instant::now();
+            let mut total = 0usize;
+            let mut oldest = Duration::ZERO;
+            for l in self.lanes.values() {
+                total += l.reads.len();
+                if let Some((_, front)) = l.reads.front()
+                    && let Some(sub) = front.submitted_at
+                {
+                    oldest = oldest.max(now.saturating_duration_since(sub));
+                }
+            }
+            (total, oldest)
+        } else {
+            (0, Duration::ZERO)
+        };
         let ((_, _, class, _, _, id), span) = self
             .lanes
             .iter_mut()
@@ -846,7 +1052,7 @@ impl Lanes {
                     && !l.waiting
                     && !waited_on
                     && read.request.options & (ZLIB | BCPACK) != 0
-                    && limit.full(l, inflating, frame)
+                    && limit.full_with_queue(l, inflating, frame, queued_reads, oldest_wait)
                 {
                     self.deferred = Some(frame);
                     return None;
@@ -884,6 +1090,13 @@ impl Lanes {
             .reads
             .get(WORKERS - 1)
             .and_then(|(_, read)| ReadAhead::for_read(read));
+        if *QUEUE_STATS {
+            let queued_reads: u64 = self.lanes.values().map(|l| l.reads.len() as u64).sum();
+            let wait_us = read
+                .submitted_at
+                .map_or(0, |t| t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+            record_queue_stat(queued_reads, self.staged, wait_us);
+        }
         Some(Job {
             pending: None,
             lane: id,
@@ -940,11 +1153,15 @@ impl Lanes {
         if before == 0 {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let now = (*QUEUE_STATS || DECODE_GUARD.is_some()).then(Instant::now);
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(read) => lane.reads.push_back((seq, read)),
+                Command::Read(mut read) => {
+                    read.submitted_at = now;
+                    lane.reads.push_back((seq, read));
+                }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
@@ -1084,6 +1301,7 @@ struct Read {
     into: Destination,
     /// A title-memory address lease; read buffers use `into` and page lists need a separate contract.
     destination: Option<destinations::Lease>,
+    submitted_at: Option<Instant>,
 }
 
 impl Read {
@@ -1197,6 +1415,7 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
             file,
             into,
             destination,
+            submitted_at: None,
         }),
     );
 }
@@ -1412,18 +1631,39 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
     // What the watchers fill alone is not read, nor decoded.
     let skip = claimed.as_ref().is_some_and(|c| c.plan == Plan::Skip);
     let memory = options & MEMORY_SOURCE != 0;
+    let file_identity = if claimed.is_none() {
+        file_id(request)
+    } else {
+        None
+    };
+    // What the keep of whole requests takes below is not kept a second time by its packed bytes.
+    let kept_once = blocks::one_keep()
+        && !memory
+        && file_identity.is_some()
+        && blocks::decoded_eligible(size)
+        && blocks::decoded_active();
     let decode = |source: &[u8], out: &mut [u8]| -> Result<usize, HRESULT> {
         // The bytes the decoder wrote: a zlib stream may end short of `out`.
         let decode = |out: &mut [u8]| -> Result<usize, HRESULT> {
             let Some(tables) = tables else {
-                return inflate(source, out).map_err(|hr| fail(hr, "zlib"));
+                let n = inflate(source, out).map_err(|hr| fail(hr, "zlib"))?;
+                record_decomp_stat(n as u64);
+                return Ok(n);
             };
             let decode = |out: &mut [u8]| {
                 let _decoding = pengvin_probe::tally!("streaming: BCPack decodes");
-                bcpack::decode(bc, source, out, tables)
-                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+                let res = bcpack::decode(bc, source, out, tables)
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()));
+                if res.is_ok() {
+                    record_decomp_stat(out.len() as u64);
+                }
+                res
             };
-            blocks::decode(bc, !memory, source, out, decode)?;
+            if kept_once {
+                decode(out)?;
+            } else {
+                blocks::decode(bc, !memory, source, out, decode)?;
+            }
             Ok(out.len())
         };
         let Some(claimed) = &claimed else {
@@ -1441,11 +1681,6 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
         claimed
             .after(out, filled, out.len(), INVALID_DATA)
             .map_err(|hr| fail(hr, WATCHERS_FAILED))
-    };
-    let file_identity = if claimed.is_none() {
-        file_id(request)
-    } else {
-        None
     };
     let ram_key = file_identity
         .filter(|_| blocks::decoded_eligible(size))
@@ -1486,6 +1721,7 @@ fn execute_into(request: &Request, mut target: Target<'_>) -> Delivery {
         };
         if let Some(delivery) = hit {
             pengvin_probe::tally!("streaming: decoded RAM cache hit", size as u64);
+            record_decoded_hit_stat(size as u64);
             let pending = delivery?;
             tracing::trace!(
                 options = format_args!("{options:#x}"),
@@ -2508,7 +2744,36 @@ mod tests {
                 file: None,
                 into: Destination::Title,
                 destination: None,
+                submitted_at: None,
             }));
+    }
+
+    #[test]
+    fn decomp_window_tracks_peak_frame_and_decoded_hits_separately() {
+        let now = Instant::now();
+        let mut w = DecompWindow::new(now, 100);
+        // Frame 100: two decompressions totalling 3 MiB.
+        w.record_decomp(100, 1 << 20);
+        w.record_decomp(100, 2 << 20);
+        // Frame 101: one decompression of 5 MiB (new peak).
+        w.record_decomp(101, 5 << 20);
+        // Frame 102: one decompression of 1 MiB + two DECODED cache hits (must not inflate decomp).
+        w.record_decomp(102, 1 << 20);
+        w.record_decoded_hit(2 << 20);
+        w.record_decoded_hit(512 << 10);
+
+        assert_eq!(w.decomp_reqs, 4);
+        assert_eq!(w.decomp_bytes, 9 << 20);
+        assert_eq!(w.max_frame_bytes, 5 << 20);
+        assert_eq!(w.decoded_hits, 2);
+        assert_eq!(w.decoded_hit_bytes, (2 << 20) + (512 << 10));
+
+        w.record_queue_sample(12, 8 << 20, 4_200);
+        w.record_queue_sample(48, 24 << 20, 18_750);
+        w.record_queue_sample(5, 4 << 20, 900);
+        assert_eq!(w.max_queued_reads, 48);
+        assert_eq!(w.max_staged_bytes, 24 << 20);
+        assert_eq!(w.max_wait_us, 18_750);
     }
 
     #[test]
@@ -2565,6 +2830,7 @@ mod tests {
                 file: None,
                 into: Destination::Title,
                 destination,
+                submitted_at: None,
             }));
             lanes.lanes.insert(0, lane);
             lanes.submit(0);
@@ -2635,6 +2901,84 @@ mod tests {
         assert!(l.start(Some(1)).is_none());
         assert_eq!(l.start(None).unwrap().read.request.options, 7 << 1);
         assert_eq!(l.start(Some(1)).unwrap().read.request.options, 0);
+    }
+
+    #[test]
+    fn decode_guard_holds_at_1_until_queue_depth_or_wait_threshold_then_caps_at_2() {
+        assert_eq!(parse_decode_guard(None), None);
+        assert_eq!(parse_decode_guard(Some("0")), None);
+        assert_eq!(parse_decode_guard(Some("1")), Some((16, Duration::from_millis(50))));
+        assert_eq!(parse_decode_guard(Some("24,40")), Some((24, Duration::from_millis(40))));
+        assert_eq!(parse_decode_guard(Some("0,40")), None);
+        assert_eq!(parse_decode_guard(Some("16,0")), None);
+        assert_eq!(parse_decode_guard(Some("bad")), None);
+
+        // Case 1: short, fresh queue stays at 1 background worker.
+        let mut l = Lanes::new(
+            STAGING,
+            DecodeLimit::Guarded {
+                max_queued: 4,
+                max_wait: Duration::from_millis(50),
+            },
+        );
+        l.lanes.insert(0, Lane::new(0, 64));
+        for _ in 0..3 {
+            read(&mut l, 0, ZLIB, 4096);
+        }
+        l.submit(0);
+        let fresh = Instant::now();
+        for (_, r) in &mut l.lanes.get_mut(&0).unwrap().reads {
+            r.submitted_at = Some(fresh);
+        }
+        let _first = l.start(Some(1)).expect("first worker always starts");
+        assert_eq!(l.inflating, 1);
+        assert!(
+            l.start(Some(1)).is_none(),
+            "short fresh queue must stay at 1 background worker"
+        );
+
+        // Case 2: queue depth > max_queued (2 + 3 = 5 > 4) opens the 2nd worker, then caps at 2.
+        for _ in 0..3 {
+            read(&mut l, 0, ZLIB, 4096);
+        }
+        l.submit(0);
+        let fresh2 = Instant::now();
+        for (_, r) in &mut l.lanes.get_mut(&0).unwrap().reads {
+            r.submitted_at = Some(fresh2);
+        }
+        let _second = l
+            .start(Some(1))
+            .expect("depth > max_queued must open 2nd worker");
+        assert_eq!(l.inflating, 2);
+        assert!(
+            l.start(Some(1)).is_none(),
+            "guarded budget must cap background workers at 2"
+        );
+
+        // Case 3: short queue (<= max_queued) with oldest_wait >= max_wait opens the 2nd worker.
+        let mut l_wait = Lanes::new(
+            STAGING,
+            DecodeLimit::Guarded {
+                max_queued: 4,
+                max_wait: Duration::from_millis(50),
+            },
+        );
+        l_wait.lanes.insert(0, Lane::new(0, 64));
+        for _ in 0..3 {
+            read(&mut l_wait, 0, ZLIB, 4096);
+        }
+        l_wait.submit(0);
+        let old = Instant::now() - Duration::from_millis(60);
+        for (_, r) in &mut l_wait.lanes.get_mut(&0).unwrap().reads {
+            r.submitted_at = Some(old);
+        }
+        let _w1 = l_wait.start(Some(1)).expect("first worker starts");
+        assert_eq!(l_wait.inflating, 1);
+        let _w2 = l_wait
+            .start(Some(1))
+            .expect("wait >= max_wait must open 2nd worker even when queue is short");
+        assert_eq!(l_wait.inflating, 2);
+        assert!(l_wait.start(Some(1)).is_none(), "still capped at 2");
     }
 
     #[test]
