@@ -1,5 +1,6 @@
 # The settings used on an RX 7600, Ryzen 5 5500 and 16 GB of RAM. Merge what you want into
 # ~/.config/PengVIn/config.toml and add your own line above the first section: game = "/path/to/your/dump"
+# These are one computer's choices, not defaults: PengVIn never reads this file by itself.
 # FSR 4 and FSR frame generation need: pengvin setup
 
 [display]
@@ -7,6 +8,7 @@ perf_hud = "fps"
 fullscreen = true
 window_system = "auto"
 vsync = false
+# 16.667 ms is a 60 Hz pace; leave it out to follow your monitor.
 frame_interval = 16.667
 frame_start = "present_timed"
 frame_latency = 2

@@ -30,10 +30,35 @@ const SWITCHES: [(&str, &str); 20] = [
 const JOB_WAKE_MAX: (&str, &str) = ("PENGVIN_JOB_WAKE_MAX", "7");
 const CONSOLE_THREADS: usize = 14;
 
-/// What to set, given what the environment holds already.
-fn missing(threads: usize, is_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+/// The switches that hold more RAM ready. Below this much they are left off: a computer sold with 16 GB shows less,
+/// as firmware and an integrated GPU keep some.
+const HOLDS_RAM: [&str; 5] = [
+    "PENGVIN_STOCK_CALM",
+    "PENGVIN_STOCK_GATHER",
+    "PENGVIN_STOCK_WHOLE",
+    "PENGVIN_STOCK_COLLAPSE",
+    "PENGVIN_PREGROW_RAM",
+];
+const ENOUGH_RAM_KIB: u64 = 12 << 20;
+
+/// The computer's RAM; 0 when it cannot be read, which leaves [`HOLDS_RAM`] off.
+fn ram_kib() -> u64 {
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| mem_total(&text)).unwrap_or(0)
+}
+
+fn mem_total(meminfo: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse().ok()
+}
+
+/// What to set on this computer, given what the environment holds already.
+fn missing(threads: usize, ram_kib: u64, is_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
     let wake = (threads < CONSOLE_THREADS).then_some(JOB_WAKE_MAX);
-    SWITCHES.into_iter().chain(wake).filter(|(name, _)| !is_set(name)).collect()
+    SWITCHES
+        .into_iter()
+        .filter(|(name, _)| ram_kib >= ENOUGH_RAM_KIB || !HOLDS_RAM.contains(name))
+        .chain(wake)
+        .filter(|(name, _)| !is_set(name))
+        .collect()
 }
 
 /// Sets every switch the environment leaves out.
@@ -45,7 +70,7 @@ pub unsafe fn apply() {
         return;
     }
     let threads = std::thread::available_parallelism().map_or(CONSOLE_THREADS, usize::from);
-    for (name, value) in missing(threads, |name| std::env::var_os(name).is_some()) {
+    for (name, value) in missing(threads, ram_kib(), |name| std::env::var_os(name).is_some()) {
         // SAFETY: the caller runs no other thread.
         unsafe { std::env::set_var(name, value) };
     }
@@ -57,14 +82,22 @@ mod tests {
 
     #[test]
     fn a_switch_set_by_hand_is_kept() {
-        let set = missing(16, |name| name == "PENGVIN_PREGROW_RAM");
+        let set = missing(16, 16 << 20, |name| name == "PENGVIN_PREGROW_RAM");
         assert_eq!(set.len(), SWITCHES.len() - 1);
         assert!(set.iter().all(|(name, _)| *name != "PENGVIN_PREGROW_RAM"));
     }
 
     #[test]
     fn only_a_cpu_with_fewer_threads_than_the_console_gets_the_worker_limit() {
-        assert!(missing(12, |_| false).contains(&JOB_WAKE_MAX));
-        assert!(!missing(16, |_| false).contains(&JOB_WAKE_MAX));
+        assert!(missing(12, 16 << 20, |_| false).contains(&JOB_WAKE_MAX));
+        assert!(!missing(16, 16 << 20, |_| false).contains(&JOB_WAKE_MAX));
+    }
+
+    #[test]
+    fn a_computer_with_little_ram_gets_no_reserve() {
+        let total = mem_total("MemTotal:        8011234 kB\nMemFree:  1 kB\n").unwrap();
+        let set = missing(16, total, |_| false);
+        assert_eq!(set.len(), SWITCHES.len() - HOLDS_RAM.len());
+        assert!(set.iter().all(|(name, _)| !HOLDS_RAM.contains(name)));
     }
 }

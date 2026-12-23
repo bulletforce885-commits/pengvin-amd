@@ -58,6 +58,10 @@ git clone https://github.com/bulletforce885-commits/pengvin-amd.git
 
 3. It opens by itself and stays in your application menu as **PengVIn AMD**. In the launcher, choose your game folder (the one with `game_scarlett_master.exe` and `shaders.rpf`) and let Setup build the graphics driver it asks for. The driver is Mesa with PengVIn's patch; it is kept in PengVIn's folder and does not replace your system's.
 
+The game folder can be on any drive, including a Windows partition, as long as Linux has it mounted before you press Play. The path is yours to choose: nothing in this repository points to one.
+
+The optimizations that replace game routines check the game's code first. On a game version they do not know, they stay off and the game's own routines run.
+
 Updates come from this repository, through the launcher or by running `install.sh` again.
 
 **If you already have the original PengVIn:** this takes its place and uses the same settings and saves. Back up `~/.config/PengVIn` and `~/.local/share/PengVIn` first. To go back, run the original's own installer.
@@ -72,7 +76,7 @@ PENGVIN_AMD_DEFAULTS=0 ~/.local/share/PengVIn/current/pengvin gui
 
 | Switches | What they do |
 |---|---|
-| `PENGVIN_STOCK_CALM`, `STOCK_GATHER`, `STOCK_WHOLE`, `STOCK_COLLAPSE`, `PREGROW_RAM` | Prepare GPU memory blocks at load and in calm moments, so driving into a busy area does not stall. Uses about 512 MB more RAM. |
+| `PENGVIN_STOCK_CALM`, `STOCK_GATHER`, `STOCK_WHOLE`, `STOCK_COLLAPSE`, `PREGROW_RAM` | Prepare GPU memory blocks at load and in calm moments, so driving into a busy area does not stall. Uses about 512 MB more RAM, so it stays off below 12 GB. |
 | `PENGVIN_DRAIN_LATE`, `REREAD_SPARSE`, `TABLE_LANES`, `VIEW_GENS`, `SLOTMAP_PREFETCH`, `NATIVE_TABLES` | Copy and reread the game's descriptor tables with less work. |
 | `PENGVIN_JOB_WAKE_MAX`, `FWPOOL_PEEK`, `AHEAD` | Wake fewer simulation workers and take fewer locks. The worker limit applies only to CPUs with fewer than 14 threads. |
 | `PENGVIN_NATIVE_MIXER`, `OPUS_C` | Faster audio mixing and decoding. Uses the system's `libopus` when it is there. |
@@ -106,7 +110,9 @@ git clone https://github.com/bulletforce885-commits/pengvin-amd.git
 
 **3. Abra o PengVIn AMD** no menu de aplicativos, escolha a pasta do jogo e deixe o Setup compilar o driver que ele pedir. O driver do seu sistema não é alterado.
 
-As otimizações já vêm ligadas. Para desligar todas, abra com `PENGVIN_AMD_DEFAULTS=0`. As atualizações vêm deste repositório.
+A pasta do jogo pode ficar em qualquer disco, inclusive numa partição do Windows, desde que ela esteja montada no Linux antes de jogar.
+
+As otimizações já vêm ligadas e se ajustam ao computador: a reserva de memória só liga com 12 GB de RAM ou mais, e as trocas de rotinas só acontecem na versão do jogo que elas conhecem. Para desligar todas, abra com `PENGVIN_AMD_DEFAULTS=0`. As atualizações vêm deste repositório.
 
 **Se você já usa o PengVIn original:** esta versão toma o lugar dele e usa as mesmas configurações e saves. Antes, faça cópia de `~/.config/PengVIn` e `~/.local/share/PengVIn`.
 
