@@ -80,7 +80,7 @@ PENGVIN_AMD_DEFAULTS=0 ~/.local/share/PengVIn/current/pengvin gui
 | `PENGVIN_FENCE_OPEN` | Waits for unfinished GPU work before reusing memory. |
 | `PENGVIN_FULL_REFLECTIONS` | Reflections at full resolution. This one looks better but costs some FPS. |
 
-On an RX 7600, Ryzen 5 5500 and 16 GB of RAM, our own build averages about 42 FPS with a 1% low near 30 in the built-in Rush Hour benchmark, with the settings in [`config/rx7600.toml`](config/rx7600.toml). That machine also uses a profile-guided build, a `sched_ext` scheduler and `mitigations=off`, none of which the installer sets up, so expect somewhat less.
+On an RX 7600, Ryzen 5 5500 and 16 GB of RAM, our own build averages about 42 FPS with a 1% low near 30 in the built-in Rush Hour benchmark, with settings close to [`config/rx7600.toml`](config/rx7600.toml). That machine also uses a profile-guided build, a `sched_ext` scheduler and `mitigations=off`, none of which the installer sets up, so expect somewhat less.
 
 ## Known problems
 

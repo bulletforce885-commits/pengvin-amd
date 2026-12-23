@@ -104,7 +104,7 @@ rt_dynamic_shadows = false
 console = "series-s"
 
 [dev]
-# Async compute off: we saw GPU hangs on the RX 7600 while looking for a cause (see README).
+# Async compute off, as a precaution against the GPU hangs described in the README. This also turns off FSR frame generation.
 compute_lanes = false
 # Only 2 threads unpack textures while the game simulates: fewer stutters.
 streaming_budget = 2
