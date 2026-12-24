@@ -8,22 +8,89 @@
 <h1 align="center">PengVIn AMD</h1>
 
 <p align="center">
-  An unofficial fork of PengVIn tuned for AMD cards on Linux<br>
-  <a href="#português">Leia em português</a>
+  PengVIn otimizado para placas AMD no Linux (versão não oficial)<br>
+  <a href="#english">Read in English</a>
 </p>
+
+## Como instalar
+
+Só funciona no **Linux**. Não existe versão para Windows nem arquivo `.exe`. Você usa o terminal **uma vez**, para instalar. Depois, abre pelo ícone, como qualquer programa.
+
+**Você precisa de:**
+
+- Placa AMD RDNA 2, 3 ou 4 (testado só na RX 7600, que é RDNA 3)
+- Processador com AVX2
+- 16 GB de RAM e cerca de 30 GB livres no disco
+- Os arquivos do seu próprio jogo. Este repositório não contém o jogo nem ajuda a consegui-lo
+
+### Passo 1: instale as ferramentas
+
+Abra o terminal e cole o comando do seu Linux.
+
+**Arch, CachyOS, Manjaro:**
+
+```sh
+sudo pacman -S --needed base-devel git rustup python glslang ninja unzip 7zip libxcb libx11 libxshmfence libxrandr wayland
+```
+
+**Fedora, Nobara:**
+
+```sh
+sudo dnf install gcc gcc-c++ make git python3 glslang ninja-build flex bison unzip pkgconf-pkg-config libxcb-devel libX11-devel libxshmfence-devel libXrandr-devel wayland-devel
+```
+
+**Debian, Ubuntu, Mint:**
+
+```sh
+sudo apt install gcc g++ make git python3 python3-venv glslang-tools ninja-build flex bison unzip pkg-config libxcb1-dev libxcb-randr0-dev libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev libxrandr-dev libwayland-dev
+```
+
+No Fedora, Debian, Ubuntu e derivados, instale também o Rust por [rustup.rs](https://rustup.rs).
+
+**SteamOS, Bazzite:** instale só o [Distrobox](https://distrobox.it). O instalador cuida do resto.
+
+### Passo 2: baixe e instale
+
+Cole um comando por vez:
+
+```sh
+git clone https://github.com/bulletforce885-commits/pengvin-amd.git
+```
+
+```sh
+./pengvin-amd/install.sh
+```
+
+O PengVIn é compilado para o seu processador, então demora. Num Ryzen 5 5500, levou cerca de 7 minutos. No fim, ele abre sozinho.
+
+### Passo 3: prepare e jogue
+
+1. No launcher, escolha a pasta do jogo: é a que tem `game_scarlett_master.exe` e `shaders.rpf`. Ela pode estar em qualquer disco, até numa partição do Windows, desde que esteja montada no Linux.
+2. Deixe o **Setup** preparar o driver que ele pedir. O driver do seu sistema não é alterado.
+3. Clique para jogar. A primeira abertura prepara os shaders e demora mais.
+
+**Nas próximas vezes**, abra pelo ícone **PengVIn AMD** no menu de aplicativos. As atualizações aparecem no próprio launcher.
+
+### Se algo der errado
+
+- **Já usa o PengVIn original?** Esta versão toma o lugar dele e usa as mesmas configurações e saves. Antes de instalar, faça cópia de `~/.config/PengVIn` e `~/.local/share/PengVIn`.
+- **A placa travou e o jogo fechou** (`ring ... timeout`)? Já aconteceu na RX 7600 e a causa não é conhecida. Abra pelo terminal sem a reserva de memória: `PENGVIN_PREGROW_RAM=0 ~/.local/share/PengVIn/current/pengvin gui`. Se continuar, troque por `PENGVIN_AMD_DEFAULTS=0`, que desliga todas as otimizações.
+- **Outro problema?** Abra uma [issue](https://github.com/bulletforce885-commits/pengvin-amd/issues) com a sua placa, a versão do kernel e a mensagem de erro. Os autores do PengVIn original não dão suporte a esta versão.
+
+## English
 
 This is [PengVIn](https://radicle.network/nodes/iris.radicle.network/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) with CPU, memory and stutter work measured on an RX 7600. It is not made or supported by PengVIn's authors: report problems with this version here, not to them.
 
 It contains no game files and does not help you get them. You need your own dump of a game you own.
 
-## Requirements
+### Requirements
 
 - Linux on x86-64. Windows is not supported.
 - A CPU with AVX2.
 - An AMD RDNA 2, 3 or 4 card. This fork was only tested on RDNA 3 (RX 7600).
 - 16 GB of RAM, and about 30 GB of free disk space for the build.
 
-## Install
+### Install
 
 1. Install the build tools.
 
@@ -66,7 +133,7 @@ Updates come from this repository, through the launcher or by running `install.s
 
 **If you already have the original PengVIn:** this takes its place and uses the same settings and saves. Back up `~/.config/PengVIn` and `~/.local/share/PengVIn` first. To go back, run the original's own installer.
 
-## What is different
+### What is different
 
 These are on by default. Add `=0` to turn one off, or use `PENGVIN_AMD_DEFAULTS=0` to turn all of them off:
 
@@ -84,39 +151,12 @@ PENGVIN_AMD_DEFAULTS=0 ~/.local/share/PengVIn/current/pengvin gui
 | `PENGVIN_FENCE_OPEN` | Waits for unfinished GPU work before reusing memory. |
 | `PENGVIN_FULL_REFLECTIONS` | Reflections at full resolution. This one looks better but costs some FPS. |
 
-On an RX 7600, Ryzen 5 5500 and 16 GB of RAM, our own build averages about 42 FPS with a 1% low near 30 in the built-in Rush Hour benchmark, with settings close to [`config/rx7600.toml`](config/rx7600.toml). That machine also uses a profile-guided build, a `sched_ext` scheduler and `mitigations=off`, none of which the installer sets up, so expect somewhat less.
+On an RX 7600, Ryzen 5 5500 and 16 GB of RAM, our own tuned build averages about 42 FPS in the built-in Rush Hour benchmark. It also uses a profile-guided build, a `sched_ext` scheduler and `mitigations=off`, which the installer does not set up. The first run of a fresh install of this version averaged 34 FPS over the first minute, with some stutters. Settings differed, so the two are not a like-for-like comparison.
 
-## Known problems
+### Known problems
 
 - **GPU hangs:** on the RX 7600 we saw a few `ring gfx_0` or `ring comp_1` timeouts, which close the game. The cause is not known. If it happens to you, try `PENGVIN_PREGROW_RAM=0`, then `PENGVIN_AMD_DEFAULTS=0`, and open an issue with your card, kernel version and log.
 - Other AMD cards, and distributions other than CachyOS, have not been tested with this fork.
-
-## Português
-
-Este é um fork não oficial do PengVIn, com otimizações de CPU, memória e travadas medidas numa RX 7600. Os autores do PengVIn não dão suporte a esta versão: relate os problemas aqui.
-
-Ele não contém arquivos do jogo nem ajuda a consegui-los. Você precisa da sua própria cópia, extraída de um jogo que você tem.
-
-**Requisitos:** Linux x86-64, processador com AVX2, placa AMD RDNA 2, 3 ou 4 (testado só em RDNA 3), 16 GB de RAM e cerca de 30 GB livres. Não funciona no Windows.
-
-**1. Instale as ferramentas de compilação** com o comando da sua distribuição, na seção [Install](#install). No SteamOS e no Bazzite, instale só o [Distrobox](https://distrobox.it). Não precisa do Radicle.
-
-**2. Baixe e instale.** A compilação demora:
-
-```sh
-git clone https://github.com/bulletforce885-commits/pengvin-amd.git
-./pengvin-amd/install.sh
-```
-
-**3. Abra o PengVIn AMD** no menu de aplicativos, escolha a pasta do jogo e deixe o Setup compilar o driver que ele pedir. O driver do seu sistema não é alterado.
-
-A pasta do jogo pode ficar em qualquer disco, inclusive numa partição do Windows, desde que ela esteja montada no Linux antes de jogar.
-
-As otimizações já vêm ligadas e se ajustam ao computador: a reserva de memória só liga com 12 GB de RAM ou mais, e as trocas de rotinas só acontecem na versão do jogo que elas conhecem. Para desligar todas, abra com `PENGVIN_AMD_DEFAULTS=0`. As atualizações vêm deste repositório.
-
-**Se você já usa o PengVIn original:** esta versão toma o lugar dele e usa as mesmas configurações e saves. Antes, faça cópia de `~/.config/PengVIn` e `~/.local/share/PengVIn`.
-
-**Se a placa travar** e o jogo fechar (`ring ... timeout`), tente `PENGVIN_PREGROW_RAM=0` e depois `PENGVIN_AMD_DEFAULTS=0`, e abra uma issue com a placa, a versão do kernel e o log.
 
 ## License
 
